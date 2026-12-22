@@ -520,8 +520,13 @@ fn run_history(seed: u64, steps: usize, exclusive: bool) {
     book.check_after_crash(&open(&file, exclusive).unwrap(), false);
 }
 
+/// 1,500 random histories, or as many as `PROPTEST_CASES` says.
+fn cases() -> u32 {
+    std::env::var("PROPTEST_CASES").ok().and_then(|n| n.parse().ok()).unwrap_or(1500)
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 1500, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: cases(), ..ProptestConfig::default() })]
 
     #[test]
     fn random_histories_survive_crashes(seed: u64, exclusive: bool) {

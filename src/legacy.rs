@@ -39,7 +39,7 @@ pub(crate) fn is_header(head: &[u8], file_len: u64) -> bool {
 /// been copied, so import into a new file and start over if it happens.
 ///
 /// Make sure that no Java process has the file open: the Java version does not
-/// lock it, and keeps up to 64 accepted messages in memory only.
+/// lock it, and keeps up to 63 accepted messages in memory only.
 pub fn import(path: impl AsRef<Path>, queue: &Queue) -> Result<u64> {
     let file = File::open(path)?;
     let len = Storage::len(&file)?;
