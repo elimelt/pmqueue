@@ -19,10 +19,8 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo test --locked
       - run: cargo doc --no-deps --locked
         env:
@@ -32,16 +30,19 @@ jobs:
         env:
           PROPTEST_CASES: 50000
 
+  # Also lints with this version, so that new lints don't break the build.
   minimum-rust-version:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - run: rustup toolchain install 1.89 --profile minimal
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install 1.89 --profile minimal --component clippy,rustfmt
       - run: cargo +1.89 check --locked
+      - run: cargo +1.89 fmt --check
+      - run: cargo +1.89 clippy --all-targets --locked -- -D warnings
 
   benchmarks-build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo check --locked --manifest-path benchmarks/Cargo.toml

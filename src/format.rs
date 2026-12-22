@@ -357,9 +357,8 @@ pub(crate) fn read_ops(mut b: &[u8], mut f: impl FnMut(Op)) -> Option<()> {
             }
             OP_LEASE => {
                 let n = u32_at(take(&mut b, 4)?, 0) as usize;
-                for r in
-                    take(&mut b, n.checked_mul(LEASE_ENTRY_LEN)?)?.chunks_exact(LEASE_ENTRY_LEN)
-                {
+                let entries = take(&mut b, n.checked_mul(LEASE_ENTRY_LEN)?)?;
+                for r in entries.as_chunks::<LEASE_ENTRY_LEN>().0 {
                     let lease = Lease {
                         seg: u64_at(r, 8),
                         frame: u64_at(r, 16),
@@ -372,8 +371,8 @@ pub(crate) fn read_ops(mut b: &[u8], mut f: impl FnMut(Op)) -> Option<()> {
             }
             OP_ACK => {
                 let n = u32_at(take(&mut b, 4)?, 0) as usize;
-                for r in take(&mut b, n.checked_mul(8)?)?.chunks_exact(8) {
-                    f(Op::Ack(u64_at(r, 0)));
+                for r in take(&mut b, n.checked_mul(8)?)?.as_chunks::<8>().0 {
+                    f(Op::Ack(u64::from_le_bytes(*r)));
                 }
             }
             OP_NEXT => {
