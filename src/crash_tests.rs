@@ -32,13 +32,14 @@ const CLAIM_BUG: bool = true;
 /// Where the decisions of a history come from.
 pub(crate) enum Choices<'a> {
     /// A random number generator, for so many steps.
+    #[cfg_attr(not(test), allow(dead_code))]
     Random(u64, usize),
     /// Given bytes, until there are no more.
     Bytes(&'a [u8]),
 }
 
 impl Choices<'_> {
-    fn next_step(&mut self) -> bool {
+    pub(crate) fn next_step(&mut self) -> bool {
         match self {
             Choices::Random(_, 0) => false,
             Choices::Random(_, left) => {
@@ -67,12 +68,12 @@ impl Choices<'_> {
         }
     }
 
-    fn one_in(&mut self, n: usize) -> bool {
+    pub(crate) fn one_in(&mut self, n: usize) -> bool {
         // Bytes that ran out are zeros, and those mean that nothing happens.
         self.below(n) == n - 1
     }
 
-    fn pick<T: Copy>(&mut self, from: &[T]) -> T {
+    pub(crate) fn pick<T: Copy>(&mut self, from: &[T]) -> T {
         from[self.below(from.len())]
     }
 }
@@ -102,11 +103,11 @@ fn tag_of(p: &[u8]) -> u64 {
 
 /// What is in a queue. The tag of a message is its id less one.
 #[derive(Default, Clone, PartialEq, Debug)]
-struct State {
+pub(crate) struct State {
     /// How often each message has been delivered, so 0 for those that wait for
     /// their first delivery. The others are leased.
-    messages: BTreeMap<u64, u32>,
-    next_tag: u64,
+    pub(crate) messages: BTreeMap<u64, u32>,
+    pub(crate) next_tag: u64,
 }
 
 impl State {
@@ -135,7 +136,7 @@ impl State {
 }
 
 /// Earliest and latest time at which a lease may end, as far as the test knows.
-type Ends = (u64, u64);
+pub(crate) type Ends = (u64, u64);
 
 fn either(a: Ends, b: Ends) -> Ends {
     (a.0.min(b.0), a.1.max(b.1))
@@ -143,12 +144,12 @@ fn either(a: Ends, b: Ends) -> Ends {
 
 /// What must be in the queue, whatever happened to it.
 #[derive(Default, Clone)]
-struct Ledger {
-    now: State,
+pub(crate) struct Ledger {
+    pub(crate) now: State,
     /// Every state since the last sync. Power loss may lead back to any.
     past: Vec<Rc<State>>,
     /// When the current leases end.
-    ends: BTreeMap<u64, Ends>,
+    pub(crate) ends: BTreeMap<u64, Ends>,
     /// The same for all leases ever, by tag and attempt, since power loss can
     /// bring one back as it was before it was moved.
     all_ends: BTreeMap<(u64, u32), Ends>,
@@ -166,13 +167,13 @@ impl Ledger {
         self.past.push(Rc::new(self.now.clone()));
     }
 
-    fn all_synced(&mut self) {
+    pub(crate) fn all_synced(&mut self) {
         self.past.clear();
         self.commit();
         self.unsure = false;
     }
 
-    fn push(&mut self, count: usize) {
+    pub(crate) fn push(&mut self, count: usize) {
         for _ in 0..count {
             self.now.messages.insert(self.now.next_tag, 0);
             self.now.next_tag += 1;
@@ -180,7 +181,7 @@ impl Ledger {
         self.commit();
     }
 
-    fn remove(&mut self, tags: impl IntoIterator<Item = u64>) {
+    pub(crate) fn remove(&mut self, tags: impl IntoIterator<Item = u64>) {
         for tag in tags {
             assert!(self.now.messages.remove(&tag).is_some(), "message {tag} was gone already");
             self.ends.remove(&tag);
@@ -188,10 +189,50 @@ impl Ledger {
         self.commit();
     }
 
-    fn lend(&mut self, tag: u64, attempt: u32, ends: Ends) {
+    pub(crate) fn lend(&mut self, tag: u64, attempt: u32, ends: Ends) {
         self.now.messages.insert(tag, attempt);
         self.ends.insert(tag, ends);
         self.all_ends.entry((tag, attempt)).and_modify(|e| *e = either(*e, ends)).or_insert(ends);
+    }
+
+    /// Checks that messages handed out between two times, for good or for so
+    /// long, are the ones that were next, and notes that. There must be `wanted`
+    /// of them, unless there weren't as many.
+    pub(crate) fn deliver(
+        &mut self,
+        got: &[Message],
+        lease: Option<u64>,
+        (start, end): Ends,
+        wanted: usize,
+    ) {
+        let State { messages, .. } = &self.now;
+        let mut fresh = messages.iter().filter(|(_, n)| **n == 0).map(|(tag, _)| *tag);
+        let due = self.ends.values().filter(|ends| ends.1 <= start).count();
+        let available = fresh.clone().take(wanted).count() + due;
+        assert!(got.len() >= wanted.min(available), "{} of {available} messages", got.len());
+        let mut deliveries = Vec::new();
+        for m in got {
+            let tag = m.id() - 1;
+            if let Some(ends) = self.ends.get(&tag) {
+                assert!(ends.0 <= end, "message {tag} is still on loan");
+                assert!(!matches!(deliveries.last(), Some((_, 1))), "new ones come last");
+            } else {
+                assert_eq!(fresh.next(), Some(tag), "not the next message");
+            }
+            assert_eq!(m.attempts(), messages[&tag] + 1);
+            deliveries.push((tag, m.attempts()));
+        }
+        if got.is_empty() {
+            return;
+        }
+        if let Some(ms) = lease {
+            for (tag, attempt) in deliveries {
+                self.lend(tag, attempt, (start + ms, end + ms));
+            }
+            self.commit();
+        } else {
+            self.remove(deliveries.into_iter().map(|(tag, _)| tag));
+        }
     }
 
     /// Checks what a crash left against the ledger, then makes the ledger match.
@@ -652,39 +693,16 @@ impl History<'_> {
         let result = core.take(max, lease, level, |m| got.push(m));
         let end = env::clock();
 
-        let State { messages, .. } = &self.book.now;
-        let mut fresh = messages.iter().filter(|(_, n)| **n == 0).map(|(tag, _)| *tag);
-        let due = self.book.ends.values().filter(|ends| ends.1 <= start).count();
-        let available = fresh.clone().take(max).count() + due;
-        if result.is_ok() && fault != Some(Fault::Read) {
-            assert!(got.len() >= max.min(available), "{} of {available} messages", got.len());
-        }
-        let mut deliveries = Vec::new();
+        let complete = result.is_ok() && fault != Some(Fault::Read);
+        self.book.deliver(&got, lease, (start, end), if complete { max } else { 0 });
         for m in &got {
-            let tag = tag_of(m);
-            assert_eq!(m.id(), tag + 1, "message changed its id");
-            if let Some(ends) = self.book.ends.get(&tag) {
-                assert!(ends.0 <= end, "message {tag} is still on loan");
-                assert!(!matches!(deliveries.last(), Some((_, 1))), "new ones come last");
-            } else {
-                assert_eq!(fresh.next(), Some(tag), "not the next message");
+            assert_eq!(m.id(), tag_of(m) + 1, "message changed its id");
+            if lease.is_some() {
+                let (id, attempt) = (m.id(), m.attempts());
+                self.held.push(Receipt { queue: self.uuid, id, attempt });
             }
-            assert_eq!(m.attempts(), messages[&tag] + 1);
-            deliveries.push((tag, m.attempts()));
         }
-        if got.is_empty() {
-            return result;
-        }
-        if let Some(ms) = lease {
-            for (tag, attempt) in deliveries {
-                self.book.lend(tag, attempt, (start + ms, end + ms));
-                self.held.push(Receipt { queue: self.uuid, id: tag + 1, attempt });
-            }
-            self.book.commit();
-        } else {
-            self.book.remove(deliveries.into_iter().map(|(tag, _)| tag));
-        }
-        if result.is_ok() && level == Durability::Full {
+        if result.is_ok() && level == Durability::Full && !got.is_empty() {
             self.book.all_synced();
         }
         result

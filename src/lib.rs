@@ -41,6 +41,8 @@ mod error;
 mod format;
 pub mod legacy;
 mod message;
+#[cfg(any(test, fuzzing, kani))]
+mod proofs;
 mod queue;
 mod storage;
 

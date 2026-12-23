@@ -212,13 +212,17 @@ can't read new files.
 ```text
 cargo test                                             # everything, a minute or two
 PROPTEST_CASES=100000 cargo test --release --lib       # many more crashes
+cargo +nightly fuzz run crashes                        # or open, decode, model
+cargo kani --lib -Z stubbing                           # proofs, see src/proofs.rs
 ```
 
 The core of it is a simulated disk (`src/crash_tests.rs`). It runs random
 histories with several handles, and at random points it kills a process, cuts
-the power, fails a write or a sync, or fills the disk. A power cut keeps any
+the power, fails a read, write or sync, or fills the disk. A power cut keeps any
 subset of the sectors that weren't synced. After each crash the queue must hold
-exactly what it promised. On top of that there are tests with real threads and
+exactly what it promised. In some histories, data that was on disk is damaged,
+and every message that is lost must be reported. With `cargo fuzz`, coverage
+guides the choice of histories. On top of that there are tests with real threads and
 killed processes, a comparison with a simple model, damage to any byte of a
 file, and files written by the Java version.
 
