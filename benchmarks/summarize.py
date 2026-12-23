@@ -36,6 +36,13 @@ def human(x):
     return f"{x:.2f}"
 
 
+def spread(v):
+    """The median, with the range in brackets."""
+    if len(v) < 2:
+        return human(v[0]) if v else ""
+    return f"{human(statistics.median(v))} ({human(min(v))}–{human(max(v))})"
+
+
 class Results:
     def __init__(self, rows):
         self.cells = {}
@@ -51,12 +58,7 @@ class Results:
         return [r[field] for r in self.cells[key].get(engine, [])]
 
     def cell(self, key, engine, field):
-        v = self.values(key, engine, field)
-        if not v:
-            return ""
-        if len(v) == 1:
-            return human(v[0])
-        return f"{human(statistics.median(v))} ({human(min(v))}–{human(max(v))})"
+        return spread(self.values(key, engine, field))
 
     def speedup(self, key, engine, field, lower_is_better):
         java, own = self.values(key, "java", field), self.values(key, engine, field)
@@ -93,6 +95,30 @@ def by_messages(scenario, _durability, _size, _threads):
     return [NAMES[scenario]]
 
 
+def describe(env):
+    """What the results depend on, as paragraphs."""
+    delay = env["sync_delay_us"]
+    java = f"Java: {env['java']}. " if "java" in env else ""
+    baseline = f", Java baseline at {env['java_baseline_commit'][:7]}" if java else ""
+    tape = f"queue-file {env['queue_file']}. " if java else ""
+    yield (
+        f"{env['cpu']}, {env['cpus']} CPUs, {env['kernel']}. The queue files are on "
+        f"{env['data_filesystem']} ({env['data_mount_options']}). "
+        f"{java}{env['rustc']}. SQLite {env['sqlite']}. "
+        f"{tape}pmqueue at {env['pmqueue_commit'][:7]}"
+        f"{' with uncommitted changes' if env['pmqueue_uncommitted_changes'] else ''}"
+        f"{baseline}. Trials: {env['trials']}."
+    )
+    if delay:
+        yield f"**Every fsync and fdatasync was made {delay:,} µs slower, for all engines.**"
+    if "nobarrier" in env["data_mount_options"].split(","):
+        yield (
+            "**The file system is mounted with `nobarrier`: a sync writes the data to the disk "
+            "but does not flush the disk's own cache, so syncs are cheaper here than on most "
+            "machines, and may not survive a loss of power.**"
+        )
+
+
 def main():
     directory = sys.argv[1]
     with open(os.path.join(directory, "raw.jsonl")) as f:
@@ -100,25 +126,7 @@ def main():
     with open(os.path.join(directory, "env.json")) as f:
         env = json.load(f)
 
-    out = []
-    delay = env["sync_delay_us"]
-    out.append("# Benchmark results")
-    out.append(
-        f"{env['cpu']}, {env['cpus']} CPUs, {env['kernel']}. The queue files are on "
-        f"{env['data_filesystem']} ({env['data_mount_options']}). "
-        f"Java: {env['java']}. {env['rustc']}. SQLite {env['sqlite']}. "
-        f"queue-file {env['queue_file']}. pmqueue at {env['pmqueue_commit'][:7]}"
-        f"{' with uncommitted changes' if env['pmqueue_uncommitted_changes'] else ''}, "
-        f"Java baseline at {env['java_baseline_commit'][:7]}. Trials: {env['trials']}."
-    )
-    if delay:
-        out.append(f"**Every fsync and fdatasync was made {delay:,} µs slower, for all engines.**")
-    if "nobarrier" in env["data_mount_options"].split(","):
-        out.append(
-            "**The file system is mounted with `nobarrier`: a sync writes the data to the disk "
-            "but does not flush the disk's own cache, so syncs are cheaper here than on most "
-            "machines, and may not survive a loss of power.**"
-        )
+    out = ["# Benchmark results", *describe(env)]
     out.append(
         "Each cell is the median of the trials, with the lowest and highest in brackets. "
         "`README.md` says what the durability classes mean."
@@ -188,4 +196,5 @@ def main():
     print("\n\n".join(out))
 
 
-main()
+if __name__ == "__main__":
+    main()
