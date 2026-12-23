@@ -676,3 +676,61 @@ fn newest_segment_by_number(path: &Path, segment: usize) -> u64 {
         .max_by_key(|at| u64::from_le_bytes(content[at + 16..at + 24].try_into().unwrap()))
         .unwrap() as u64
 }
+
+/// Length of a frame with `n` numbered messages.
+fn push_len(n: u64) -> u64 {
+    (48 + n * (8 + numbered(0).len() as u64)).next_multiple_of(8)
+}
+
+/// Length of a frame that hands out `n` messages, all of them for the first time.
+fn claim_len(n: u64) -> u64 {
+    (48 + 5 + 40 * n + 5 + 29u64).next_multiple_of(8)
+}
+
+/// Two claims are damaged, and one lies between messages that the other handed
+/// out.
+#[test]
+fn a_damaged_claim_among_messages_of_another_does_not_hide_the_rest() {
+    let temp = Temp::new();
+    let queue = Queue::open(temp.path()).unwrap();
+    queue.push_batch((0..4).map(numbered).collect::<Vec<_>>().iter()).unwrap();
+    let _ = queue.claim(LONG).unwrap().unwrap().into_parts();
+    queue.push(&numbered(4)).unwrap();
+    for job in queue.claim_batch(4, LONG).unwrap() {
+        let _ = job.into_parts();
+    }
+    queue.push(&numbered(5)).unwrap();
+    assert_eq!(queue.pop().unwrap().unwrap().payload(), numbered(5));
+    drop(queue);
+    let first = 4096 + 144 + push_len(4);
+    let second = first + claim_len(1) + push_len(1);
+    for claim in [first, second] {
+        overwrite(&temp.path(), claim + 48, &[0xFF]); // the first byte of its body
+    }
+    let (seen, errors) = count_after_reopening(&temp.path());
+    assert!(seen == 5 || errors > 0, "{seen} of 5 messages and no error");
+}
+
+/// The damage is to the second segment that has to be read, not to the first.
+#[test]
+fn a_damaged_claim_after_a_damaged_snapshot_loses_no_messages() {
+    let temp = Temp::new();
+    let queue = Options::new().segment_size(4096).open(temp.path()).unwrap();
+    let mut n = 0;
+    while newest_segment(&temp.path(), 4096) == 4096 {
+        queue.push(&numbered(n)).unwrap();
+        n += 1;
+    }
+    let newest = newest_segment(&temp.path(), 4096);
+    for job in queue.claim_batch(3, LONG).unwrap() {
+        let _ = job.into_parts();
+    }
+    assert_eq!(queue.pop().unwrap().unwrap().payload(), numbered(3));
+    // This one says that all of the above is on disk.
+    queue.push(&numbered(n)).unwrap();
+    drop(queue);
+    overwrite(&temp.path(), newest + 64 + 48, &[0xFF]);
+    overwrite(&temp.path(), newest + 144 + push_len(1) + 48, &[0xFF]);
+    let (seen, _) = count_after_reopening(&temp.path());
+    assert_eq!(seen, n, "messages, none of which was damaged");
+}
