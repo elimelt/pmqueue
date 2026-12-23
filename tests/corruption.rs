@@ -231,6 +231,23 @@ fn a_damaged_message_is_reported_until_it_is_skipped() {
     assert!(queue.pop().unwrap().is_none());
 }
 
+/// So that somebody can look at that place in the file.
+#[test]
+fn an_error_says_where_the_damage_is() {
+    let temp = Temp::new();
+    let queue = damaged_queue(&temp, 40, &[]);
+    for i in [2, 20, 39] {
+        let content = std::fs::read(temp.path()).unwrap();
+        let payload = content.windows(260).position(|w| w == numbered(i)).unwrap() as u64;
+        overwrite(&temp.path(), payload, &[0xFF]);
+        while queue.pop().is_ok() {}
+        let Err(Error::Corrupt { offset, .. }) = queue.pop() else { panic!("no error") };
+        // The frame begins with its header and the length and kind of the message.
+        assert_eq!(offset, payload - 48 - 8);
+        assert_eq!(queue.skip_damaged().unwrap(), 1);
+    }
+}
+
 #[test]
 fn a_damaged_message_that_is_due_again_can_be_skipped() {
     let temp = Temp::new();

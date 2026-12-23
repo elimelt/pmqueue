@@ -1330,9 +1330,9 @@ mod tests {
     }
 
     /// A file with one segment and no messages, whose checksums are all right.
-    /// Its first frame says where the cursor is, and an END names a segment that
-    /// doesn't exist, if given.
-    fn crafted(cursor: Cursor, next: Option<Next>) -> SimFile {
+    /// Its first frame says where the cursor is. More may follow, with any flags
+    /// and control section.
+    fn crafted(cursor: Cursor, more: &[(u16, Vec<u8>)]) -> SimFile {
         let mut content = vec![0; 8192];
         let uuid = 7;
         let sb = Superblock { segment_size: 4096, uuid };
@@ -1345,10 +1345,7 @@ mod tests {
         let (mut off, mut prev) = (SEGMENT_HEADER_LEN, key);
         let mut frames = vec![(FLAG_SNAPSHOT, Vec::new())];
         put_cursor(&mut frames[0].1, &cursor);
-        if let Some(next) = next {
-            frames.push((FLAG_END, Vec::new()));
-            put_next(&mut frames[1].1, &next);
-        }
+        frames.extend_from_slice(more);
         for (flags, ctl) in frames {
             let header = FrameHeader {
                 crc: 0,
@@ -1373,7 +1370,7 @@ mod tests {
     #[test]
     #[ignore = "known bug: the number of messages overflows"]
     fn a_crafted_cursor_does_no_harm() {
-        let file = crafted(Cursor { seg: 1, frame: 144, rec: 0, id: 9 }, None);
+        let file = crafted(Cursor { id: 9, ..START }, &[]);
         if let Ok(core) = open(&file, false) {
             assert_eq!(core.with(|e| e.stats()).unwrap().ready, 0);
         }
@@ -1384,11 +1381,83 @@ mod tests {
     #[test]
     #[ignore = "known bug: takes as much memory as a crafted file says"]
     fn a_crafted_segment_number_does_no_harm() {
-        let next = Next { seq: 2, slot: 100_000, slots: 1 };
-        let file = crafted(Cursor { seg: 1, frame: 144, rec: 0, id: 1 }, Some(next));
+        let mut end = Vec::new();
+        put_next(&mut end, &Next { seq: 2, slot: 100_000, slots: 1 });
+        let file = crafted(START, &[(FLAG_END, end)]);
         if let Ok(core) = open(&file, false) {
             let stats = core.with(|e| e.stats()).unwrap();
             assert!(stats.reusable <= stats.file_size, "{stats:?}");
         }
+    }
+
+    /// The cursor of a new queue.
+    const START: Cursor = Cursor { seg: 1, frame: 144, rec: 0, id: 1 };
+
+    #[test]
+    fn a_control_section_that_makes_no_sense_is_an_error() {
+        let mut next = Vec::new();
+        put_next(&mut next, &Next { seq: 2, slot: 1, slots: 1 });
+        // Not an operation, an END without a NEXT, and a NEXT without an END.
+        for frame in [(0, vec![99]), (FLAG_END, vec![]), (0, next)] {
+            let result = open(&crafted(START, &[frame]), false).map(drop);
+            assert!(matches!(result, Err(Error::Corrupt { what: "control section", .. })));
+        }
+        open(&crafted(START, &[(0, vec![])]), false).unwrap();
+    }
+
+    /// A handle knows that a message is on disk. The message is damaged, and then
+    /// something makes the handle read the log again. Now that ends earlier, so
+    /// what the handle knew about the disk is wrong.
+    #[test]
+    fn a_push_is_synced_even_if_the_log_has_become_shorter() {
+        let file = SimFile::default();
+        let core = open(&file, false).unwrap();
+        push(&core, 100, 1, Durability::Full);
+        push(&core, 1000, 2, Durability::Full);
+        file.rot(9, Rot::Zeros);
+        file.disk.lock().unwrap().fail_write = Some((0, 0));
+        assert!(core.push(NewMessage::new(b"fails"), Durability::Os).is_err());
+        push(&core, 200, 3, Durability::Full);
+        let (got, _) = drain(&open(&file.power_loss(|_| 0), false).unwrap());
+        assert_eq!(got, [1, 3]);
+    }
+
+    /// The last message is damaged. A handle opened after that takes it for the
+    /// end of the log and goes on there. The first one saw the message when it was
+    /// good, and goes on behind it. So they write over each other.
+    #[test]
+    #[ignore = "known bug: a synced push is gone without an error"]
+    fn handles_agree_where_the_log_ends_after_damage() {
+        let file = SimFile::default();
+        let core = open(&file, false).unwrap();
+        push(&core, 100, 1, Durability::Full);
+        push(&core, 1000, 2, Durability::Full);
+        file.rot(9, Rot::Zeros);
+        let other = open(&file, false).unwrap();
+        push(&core, 200, 3, Durability::Full);
+        push(&other, 1500, 4, Durability::Full);
+        let (got, errors) = drain(&open(&file, false).unwrap());
+        assert!(got.contains(&3) && got.contains(&4), "{got:?} with {errors} errors");
+    }
+
+    /// A sync waits for the threads that shared the last one, but not for long:
+    /// they may be done.
+    #[test]
+    fn threads_that_stop_do_not_hold_up_the_others() {
+        let core = &open(&SimFile::default(), false).unwrap();
+        let start = std::time::Instant::now();
+        std::thread::scope(|s| {
+            for n in 0..8 {
+                s.spawn(move || {
+                    for _ in 0..100 * n {
+                        // The others hold the engine or the file at times.
+                        let push = || core.push(NewMessage::new(b"x"), Durability::Full);
+                        while matches!(push(), Err(Error::Busy)) {}
+                    }
+                });
+            }
+        });
+        assert_eq!(core.with(|e| Ok(e.len())).unwrap(), 2800);
+        assert!(start.elapsed() < Duration::from_secs(30));
     }
 }
