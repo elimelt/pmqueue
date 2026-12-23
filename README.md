@@ -123,14 +123,14 @@ medians of 5 runs, messages of 1 KiB. All of these are synced to disk.
 
 | 1 KiB messages per second | Java | pmqueue | | SQLite |
 | --- | ---: | ---: | ---: | ---: |
-| push, 1 thread | 6,020 | 12,400 | 2.1x | 6,370 |
-| pop, 1 thread | 7,380 | 15,500 | 2.1x | 8,240 |
-| push, 4 threads | 2,990 | 22,500 | 7.5x | 8,150 |
-| pop, 4 threads | 4,650 | 29,800 | 6.4x | 7,450 |
-| push, 16 threads | 2,820 | 39,900 | 14.1x | 7,090 |
-| pop, 16 threads | 4,280 | 49,500 | 11.6x | 7,430 |
-| push, 64 per sync | 127,000 | 208,000 | 1.6x | 111,000 |
-| pop, 64 per sync | no such call | 634,000 |  | 105,000 |
+| push, 1 thread | 5,820 | 12,900 | 2.2x | 7,470 |
+| pop, 1 thread | 7,970 | 17,200 | 2.2x | 7,570 |
+| push, 4 threads | 3,700 | 22,300 | 6.0x | 6,970 |
+| pop, 4 threads | 5,350 | 26,400 | 4.9x | 7,500 |
+| push, 16 threads | 3,490 | 44,400 | 12.7x | 7,050 |
+| pop, 16 threads | 3,720 | 64,700 | 17.4x | 6,960 |
+| push, 64 per sync | 122,000 | 221,000 | 1.8x | 101,000 |
+| pop, 64 per sync | no such call | 676,000 |  | 93,900 |
 
 That machine's file system is mounted with `nobarrier`, so a sync doesn't wait
 for the disk to empty its cache and takes only about 50 µs. Most real disks are
@@ -138,14 +138,14 @@ slower. This is the same with every sync made one millisecond longer:
 
 | 1 KiB messages per second | Java | pmqueue | | SQLite |
 | --- | ---: | ---: | ---: | ---: |
-| push, 1 thread | 652 | 732 | 1.1x | 628 |
-| pop, 1 thread | 656 | 716 | 1.1x | 635 |
-| push, 4 threads | 621 | 2,610 | 4.2x | 634 |
-| pop, 4 threads | 626 | 2,600 | 4.2x | 628 |
-| push, 16 threads | 611 | 8,290 | 13.6x | 642 |
-| pop, 16 threads | 622 | 8,430 | 13.6x | 622 |
-| push, 64 per sync | 35,300 | 41,700 | 1.2x | 31,800 |
-| pop, 64 per sync | no such call | 44,100 |  | 32,600 |
+| push, 1 thread | 694 | 728 | 1.0x | 629 |
+| pop, 1 thread | 677 | 737 | 1.1x | 629 |
+| push, 4 threads | 599 | 2,600 | 4.3x | 629 |
+| pop, 4 threads | 609 | 2,700 | 4.4x | 625 |
+| push, 16 threads | 604 | 9,330 | 15.4x | 594 |
+| pop, 16 threads | 622 | 9,390 | 15.1x | 624 |
+| push, 64 per sync | 36,000 | 40,400 | 1.1x | 33,600 |
+| pop, 64 per sync | no such call | 45,400 |  | 33,200 |
 
 - **One thread, one sync per message:** both versions wait for the disk most of
   the time, and no design gets around that. The slower the disk, the smaller the
@@ -155,11 +155,20 @@ slower. This is the same with every sync made one millisecond longer:
 - **64 per sync:** the two don't promise the same. `push_batch` returns when the
   messages are on disk. Java's `offer` returns before, and a crash can lose up to
   63 messages that it accepted.
-- **Without syncs** (`Durability::Os`): 620,000 single pushes per second,
-  1,300,000 with exclusive access, and 2,800,000 in batches of 64. Java has no
+- **Without syncs** (`Durability::Os`): 575,000 single pushes per second,
+  1,040,000 with exclusive access, and 2,690,000 in batches of 64. Java has no
   such mode, so there is nothing to compare this with. SQLite with
-  `synchronous=OFF` does 132,000 and 486,000.
-- **Opening** a queue with 200,000 messages takes 0.35 ms instead of 3.9 ms.
+  `synchronous=OFF` does 119,000 and 444,000. Threads don't help here, since they
+  have to take turns: 4 of them get 237,000 pushes per second.
+- **Opening** a queue with 200,000 messages takes 0.36 ms instead of 4.0 ms.
+
+In [whole applications](benchmarks/README.md#whole-applications) it matters more how
+long a message is under way. With 400 synced jobs per second and 8 workers, a
+worker has a job after 0.21 ms in the median and 0.42 ms at the 99th percentile,
+against 0.69 ms and 12.5 ms with SQLite. After `kill -9` a process opens the queue
+and has its next message in 1.3 ms. See the results with
+[normal](benchmarks/results/2026-12-linux-vm-macro/summary.md) and
+[slower](benchmarks/results/2026-12-linux-vm-macro-1ms-sync/summary.md) syncs.
 
 SQLite is used here as people use it for queues, a table in WAL mode with
 `synchronous=FULL`. For other sizes, the spread between runs, the
@@ -212,19 +221,30 @@ can't read new files.
 ```text
 cargo test                                             # everything, a minute or two
 PROPTEST_CASES=100000 cargo test --release --lib       # many more crashes
+MORE_OPERATIONS=1 cargo test --release --lib exhaustive_tests
+RUSTFLAGS="--cfg loom" cargo test --release --lib loom_tests
 cargo +nightly fuzz run crashes                        # or open, decode, model
 cargo kani --lib -Z stubbing                           # proofs, see src/proofs.rs
 ```
 
-The core of it is a simulated disk (`src/crash_tests.rs`). It runs random
-histories with several handles, and at random points it kills a process, cuts
-the power, fails a read, write or sync, or fills the disk. A power cut keeps any
-subset of the sectors that weren't synced. After each crash the queue must hold
-exactly what it promised. In some histories, data that was on disk is damaged,
-and every message that is lost must be reported. With `cargo fuzz`, coverage
-guides the choice of histories. On top of that there are tests with real threads and
-killed processes, a comparison with a simple model, damage to any byte of a
-file, and files written by the Java version.
+The core of it is a simulated disk. The real engine runs on it, and at any point a
+process dies, the power goes, a read, write or sync fails, or the disk is full. A
+power cut keeps any subset of the sectors that weren't synced. After each crash the
+queue must hold exactly what it promised.
+
+- **Proved** for all values, with Kani: the encoding of headers and operations.
+- **Every case, up to a size:** all sequences of up to 3 operations with every
+  crash in them, and every order in which 2 or 3 threads can run.
+- **Random cases:** hundreds of thousands of longer histories, also with damage to
+  data that was on disk, where every message that is lost must be reported. Four
+  fuzz targets do the same with coverage as a guide.
+- **Real threads, real processes and `kill -9`**, and files written by the Java
+  version.
+
+All of this runs on every pull request.
+[docs/design.md](docs/design.md#how-we-know-that-it-works) says exactly what each
+of these covers and what it doesn't. In short: the engine as a whole isn't proved,
+and nobody has pulled a plug.
 
 ## License
 

@@ -128,7 +128,30 @@ What helped in the first version:
 What helped after that, compared with `ab.sh`. The ratio is the median of pairs
 of runs, with the lowest and the highest in brackets:
 
-@@TABLE@@
+| 1 KiB messages | threads | normal syncs | syncs 1 ms slower | not synced |
+| --- | ---: | ---: | ---: | ---: |
+| push | 1 | 1.04 (0.82 to 1.34) | 1.04 (0.99 to 1.06) | 1.09 (1.07 to 1.53) |
+| push | 4 | 0.98 (0.76 to 1.10) | 1.02 (0.98 to 1.06) | 1.61 (1.54 to 1.81) |
+| push | 16 | 1.24 (1.08 to 1.38) | 1.11 (1.00 to 1.22) | 1.30 (1.20 to 1.43) |
+| pop | 1 | 0.99 (0.68 to 1.22) | 1.02 (0.90 to 1.15) | 1.09 (1.05 to 1.16) |
+| pop | 4 | 0.97 (0.79 to 1.12) | 1.01 (0.95 to 1.13) | 2.77 (2.39 to 3.04) |
+| pop | 16 | 1.45 (1.37 to 1.61) | 1.11 (1.02 to 1.26) | 2.31 (2.16 to 2.41) |
+
+With 1 and 4 threads that sync, the difference is noise. This comes from:
+
+- **Standing in line** instead of waiting for a lock. This is all of the gain
+  with several threads and no syncs. It is still a queue with one end, so 4 threads
+  together are slower than one alone: 242,000 pushes per second, not 575,000.
+- **Crews** that are woken with one system call. Waking 15 threads one by one
+  took 108 µs of the 370 µs that a round took.
+- **One read less per operation**, and a message that is popped right after its
+  push comes from memory. That is the 5 to 10% with one thread and no syncs. The
+  CPU work outside of the kernel became more, though: a call takes about 50 ns
+  longer than before, because of the line and the crews.
+- **Reading little at first** when another handle has added something. A push
+  through one handle and a pop through another took 21 µs without the kernel, and
+  now takes 0.9 µs. With real files and syncs, most of the time goes elsewhere: 4
+  producer and 4 consumer processes got 7% faster (1.00 to 1.16).
 
 What didn't, and was taken out again:
 
@@ -191,7 +214,7 @@ the engine:
   data that was on disk: flipped bits, lost sectors, writes that went nowhere or
   to the wrong place. A program that only follows the format works out which
   commits are damaged and whether anything left says so. If so, each lost message
-  must be reported. @@HISTORIES@@ histories passed on the final code.
+  must be reported. More than 500,000 histories passed on the final code.
 - Four fuzz targets (`fuzz/`) search with coverage as a guide: the same histories,
   damaged files with and without corrected checksums, the decoders, and the public
   API against a model.
