@@ -381,7 +381,8 @@ impl<S: Storage> Engine<S> {
         let head: [u8; SUPERBLOCK_LEN] = *page.first_chunk().expect("fits");
         // A crash while creating the file can leave zeros where the superblock
         // belongs, in a file of less than two pages. Anything else is not ours.
-        let create = page.iter().all(|&b| b == 0) && holds_nothing(&*io)?;
+        let create =
+            page.iter().all(|&b| b == 0) && io.len()? <= 2 * DATA_START && holds_nothing(&*io)?;
         let sb = if create {
             Superblock { segment_size: config.segment_size, uuid: env::random() }
         } else {
