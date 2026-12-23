@@ -225,6 +225,9 @@ struct CrewsState {
     /// How many are likely to join the next crew, and how long to wait for them.
     expected: usize,
     patience: Duration,
+    /// How many times in a row it was in vain to wait for them. Then threads don't
+    /// come back at once, and the wait gets shorter.
+    in_vain: u32,
     /// Syncs take a while. Then each thread does its own work before it waits for
     /// one, so that consumers see a new message at once.
     slow: bool,
@@ -246,7 +249,8 @@ impl Drop for Shift<'_> {
         // moment. If the next crew doesn't wait for them, the threads fall into two
         // groups that take turns, and wait twice as long.
         state.expected = self.size + state.next.as_ref().map_or(0, |crew| crew.jobs().len());
-        state.patience = (self.took / PATIENCE).min(Duration::from_millis(1));
+        state.patience =
+            (self.took / PATIENCE).min(Duration::from_millis(1)) / (1 << state.in_vain);
         state.slow = is_slow(self.took);
         if state.next.is_none() {
             state.at_work = None;
@@ -452,12 +456,19 @@ impl Crews {
         let start = Instant::now();
         while crew.jobs().len() < expected {
             let waited = start.elapsed();
-            let Some(left) = patience.checked_sub(waited) else { break };
+            let Some(left) = patience.checked_sub(waited) else {
+                let mut state = self.lock();
+                state.in_vain = (state.in_vain + 1).min(5);
+                return;
+            };
             if waited < Duration::from_micros(30) {
                 std::thread::yield_now();
             } else {
                 std::thread::park_timeout(left);
             }
+        }
+        if expected > 1 {
+            self.lock().in_vain = 0;
         }
     }
 }
