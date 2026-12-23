@@ -437,7 +437,10 @@ impl Model<'_> {
                     queue.push_batch(new)
                 };
                 let after = queue.stats().unwrap().file_size;
-                assert!(after <= before.max(self.max_size), "a push made the file too large");
+                // An acknowledgement may have started a segment beyond the limit.
+                let started = 4096 + (before - 4096).next_multiple_of(self.segment);
+                let limit = started.max(self.max_size);
+                assert!(after <= limit, "a push made the file too large: {before} to {after}");
                 match ids {
                     Ok(ids) => assert_eq!(ids, next..next + count as u64),
                     Err(Error::Full) if self.max_size < u64::MAX => return,

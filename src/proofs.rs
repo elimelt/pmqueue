@@ -414,6 +414,7 @@ mod tests {
                 seq: a.0, slot: a.1, slots: a.2, check_from: a.3, link: a.4, first_id: a.5,
             };
             segment_header_round_trip(h, other.0, other.1, other.2);
+            segment_header_round_trip(SegmentHeader { slots: 0, ..h }, other.0, other.1, other.2);
         }
 
         #[test]

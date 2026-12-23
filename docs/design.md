@@ -132,6 +132,15 @@ What didn't, and was taken out again:
   a time, such as leaving out a sync. The crash tests caught 11. One more is
   caught by the tests on damaged files. The other two removed checks that others
   back up.
+- Some histories go on after damage to data that was on disk: flipped bits, lost
+  sectors, writes that went nowhere or to the wrong place. A program that only
+  follows the format works out which commits are damaged and whether anything
+  left says so. If so, each lost message must be reported.
+- Four fuzz targets (`fuzz/`) search for trouble with coverage as a guide: the
+  same histories, damaged files with and without corrected checksums, the
+  decoders, and the public API against a model.
+- `src/proofs.rs` states what must hold for the encoding. Kani proves it for all
+  values, up to a size where there are lengths, but not for CRC-32 itself.
 - Real threads, real processes and `kill -9` are tested too. Real power loss
   isn't: for that you need a machine to unplug.
 
