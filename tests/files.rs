@@ -62,6 +62,28 @@ fn space_is_reused_so_the_file_stays_small() {
     assert!(total as u64 > 3 * size, "{size} bytes for {total} of messages");
 }
 
+/// Each of these needs three slots in a row.
+#[test]
+fn space_of_messages_larger_than_a_segment_is_reused() {
+    let temp = Temp::new();
+    let queue = Options::new().segment_size(4096).open(temp.path()).unwrap();
+    for i in 0..100 {
+        queue.push(&[i; 10_000]).unwrap();
+        assert_eq!(queue.pop().unwrap().unwrap()[0], i);
+    }
+    let size = file_len(&temp.path());
+    assert!(size < 100_000, "{size} bytes after 1 MB of messages");
+}
+
+#[test]
+fn a_file_may_have_exactly_the_maximum_size() {
+    let temp = Temp::new();
+    let max = 3 * 4096;
+    let queue = Options::new().segment_size(4096).max_size(max).open(temp.path()).unwrap();
+    while queue.push(&[0; 200]).is_ok() {}
+    assert_eq!(file_len(&temp.path()), max);
+}
+
 /// Without syncs there is one every 16 MiB, and freed space waits for it.
 #[test]
 fn space_is_reused_without_syncs_too() {
