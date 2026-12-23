@@ -366,6 +366,7 @@ pub fn model(data: &[u8]) {
         sent: BTreeMap::new(),
         jobs: Vec::new(),
         receipts: Vec::new(),
+        most_leased: 0,
     };
     while m.rng.next_step() {
         m.step();
@@ -395,6 +396,8 @@ struct Model<'a> {
     sent: BTreeMap<u64, Expected>,
     jobs: Vec<Delivery>,
     receipts: Vec<Receipt>,
+    /// The most leases that there have been.
+    most_leased: u64,
 }
 
 impl Model<'_> {
@@ -438,8 +441,12 @@ impl Model<'_> {
                     queue.push_batch(new)
                 };
                 let after = queue.stats().unwrap().file_size;
-                // An acknowledgement may have started a segment beyond the limit.
-                let started = 4096 + (before - 4096).next_multiple_of(self.segment);
+                // An acknowledgement may have started a segment beyond the limit,
+                // and one of several slots if there were many leases.
+                let slots = (2 * (600 + 48 * self.most_leased)).div_ceil(self.segment);
+                let started = 4096
+                    + (before - 4096).next_multiple_of(self.segment)
+                    + (slots - 1) * self.segment;
                 let limit = started.max(self.max_size);
                 assert!(after <= limit, "a push made the file too large: {before} to {after}");
                 match ids {
@@ -537,6 +544,7 @@ impl Model<'_> {
         let stats = queue.stats().unwrap();
         let all = self.book.now.messages.len() as u64;
         let leased = self.book.ends.len() as u64;
+        self.most_leased = self.most_leased.max(leased);
         assert_eq!((stats.ready, stats.in_flight), (all - leased, leased));
         assert_eq!(queue.len().unwrap(), all);
         assert_eq!(stats.file_size, std::fs::metadata(&self.path).unwrap().len());

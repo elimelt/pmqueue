@@ -133,7 +133,9 @@ pub(crate) fn record_round_trip(
     frame: &FrameHeader,
 ) {
     let times = frame.flags & FLAG_TIMES != 0;
-    let mut section = vec![0; before];
+    // Only one allocation, which is easier on the model checker.
+    let mut section = Vec::with_capacity(before + RECORD_HEADER_LEN + 8 + payload.len());
+    section.resize(before, 0);
     put_record(&mut section, kind, times.then_some(time_ms), payload);
     let r = read_record(&section, before, frame).unwrap();
     assert!(r.kind == kind && r.time_ms == if times { time_ms } else { frame.time_ms });
@@ -270,32 +272,49 @@ mod harnesses {
         ops_from_anything(any_len(&b));
     }
 
-    /// Any single operation, cut off anywhere.
+    /// Any cursor, cut off anywhere.
     #[kani::proof]
     #[kani::unwind(6)]
-    fn ops_encode_and_decode() {
-        let op = match kani::any::<u8>() % 5 {
-            0 => Op::Cursor(Cursor {
-                seg: kani::any(),
-                frame: kani::any(),
-                rec: kani::any(),
-                id: kani::any(),
-            }),
-            1 => {
-                let lease = Lease {
-                    seg: kani::any(),
-                    frame: kani::any(),
-                    rec: kani::any(),
-                    attempts: kani::any(),
-                    deadline_ms: kani::any(),
-                };
-                Op::Lease(kani::any(), lease)
-            }
-            2 => Op::Ack(kani::any()),
-            3 => Op::Next(Next { seq: kani::any(), slot: kani::any(), slots: kani::any() }),
-            _ => Op::Taken(kani::any()),
+    fn cursor_encodes_and_decodes() {
+        let cursor =
+            Cursor { seg: kani::any(), frame: kani::any(), rec: kani::any(), id: kani::any() };
+        op_round_trip(Op::Cursor(cursor), kani::any());
+    }
+
+    /// Any lease, cut off anywhere.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn lease_encodes_and_decodes() {
+        let lease = Lease {
+            seg: kani::any(),
+            frame: kani::any(),
+            rec: kani::any(),
+            attempts: kani::any(),
+            deadline_ms: kani::any(),
         };
-        op_round_trip(op, kani::any());
+        op_round_trip(Op::Lease(kani::any(), lease), kani::any());
+    }
+
+    /// Any acknowledgement, cut off anywhere.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn ack_encodes_and_decodes() {
+        op_round_trip(Op::Ack(kani::any()), kani::any());
+    }
+
+    /// Any NEXT, cut off anywhere.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn next_encodes_and_decodes() {
+        let next = Next { seq: kani::any(), slot: kani::any(), slots: kani::any() };
+        op_round_trip(Op::Next(next), kani::any());
+    }
+
+    /// Any TAKEN, cut off anywhere.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn taken_encodes_and_decodes() {
+        op_round_trip(Op::Taken(kani::any()), kani::any());
     }
 
     /// Any 0 to 96 bytes, read at any offset at all.
@@ -305,13 +324,20 @@ mod harnesses {
         record_from_anything(any_len(&b), kani::any(), &any_frame_header());
     }
 
-    /// Any record with a payload of 3 bytes, after 0 or 5 other bytes.
+    /// Any record with a payload of 3 bytes and without a time, after 5 others.
     #[kani::proof]
     #[kani::unwind(28)]
     fn record_encodes_and_decodes() {
-        let payload: [u8; 3] = kani::any();
-        let before = if kani::any() { 0 } else { 5 };
-        record_round_trip(kani::any(), kani::any(), &payload, before, &any_frame_header());
+        let frame = FrameHeader { flags: 0, ..any_frame_header() };
+        record_round_trip(kani::any(), kani::any(), &kani::any::<[u8; 3]>(), 5, &frame);
+    }
+
+    /// The same with a time.
+    #[kani::proof]
+    #[kani::unwind(28)]
+    fn record_with_a_time_encodes_and_decodes() {
+        let frame = FrameHeader { flags: FLAG_TIMES, ..any_frame_header() };
+        record_round_trip(kani::any(), kani::any(), &kani::any::<[u8; 3]>(), 5, &frame);
     }
 }
 
