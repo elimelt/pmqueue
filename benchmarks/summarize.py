@@ -180,8 +180,15 @@ def main():
         "Messages per second. Every call hands its data to the operating system before it "
         "returns, so it survives a crash of the process but not a loss of power. Java has no "
         "such mode.",
-        lambda _s, d, _z, _t: d == "none",
+        lambda s, d, _z, _t: d == "none" and not s.startswith("mt-"),
         *size_labels,
+    )
+    section(
+        "Not synced, many threads",
+        "Messages of 1,024 B per second, all threads together, on one queue.",
+        lambda s, d, _z, _t: d == "none" and s.startswith("mt-"),
+        ["operation", "threads"],
+        by_threads,
     )
     section(
         "Opening a queue",

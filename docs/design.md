@@ -58,7 +58,8 @@ has two well-known holes that are closed here:
   without a word. So each frame says up to where the log was already on disk when
   it was written. A bad frame before that point can't be an unfinished write. It
   is reported as `Error::Corrupt` when a consumer gets there, and
-  `skip_damaged` goes on after it.
+  `skip_damaged` goes on after it. If a bad frame may have handed out messages,
+  they are delivered again, unless something later acknowledges them.
 - **A failed sync.** Linux reports a failed sync once and may then treat the
   lost pages as clean, so a second try would succeed without having written
   them. After a failed sync a handle refuses to go on. Opening the queue
@@ -70,14 +71,26 @@ power loss could bring back a state that needs the old contents.
 ## Sharing
 
 Each operation takes a lock on the file (`flock`), reads what others have
-appended, and appends its own frame. Checking for news costs two or three small
-reads. There is no shared memory, and a process that dies leaves nothing to clean
-up, because the kernel drops its lock.
+appended, and appends its own frame. Checking for news costs one small read. There
+is no shared memory, and a process that dies leaves nothing to clean up, because
+the kernel drops its lock.
 
-Syncs run without the lock. While one thread waits for the disk, others append,
-and the next sync covers all of them. The thread that is about to sync also
-waits a moment for threads that were part of the last group, at most half as
-long as the last sync took and never more than a millisecond.
+Threads that share a handle help each other (`src/commit.rs`):
+
+- **Without syncs**, a thread that finds another one at work stands in line.
+  Whoever is at work does what is in line as well, under one lock on the file and
+  with one write.
+- **With syncs**, all who come while one is running form a crew, and share the
+  next one. One of them syncs, and wakes all others with one system call. Before
+  that it waits a moment for threads that were part of the last groups, at most
+  half as long as the last sync took and never more than a millisecond, and less
+  if they didn't come the last few times.
+- If syncs take less than a quarter of a millisecond, the one that syncs also does
+  the work of the crew, just before. If they take longer, each thread does its
+  own first, as above, so that consumers see a new message at once.
+
+Syncs run without the lock on the file. Processes share the file but not their
+syncs.
 
 `Options::exclusive` holds the lock all the time, which saves a few system calls
 per operation.
@@ -98,7 +111,7 @@ Everything here was measured on the machine described in
 [the benchmark results](../benchmarks/results). Numbers are for messages of
 1 KiB.
 
-What helped:
+What helped in the first version:
 
 - Writing zeros ahead of the log, up to 256 KiB at a time. A sync that also has
   to record a new file size took 105 to 145 µs, one that doesn't 41 to 56 µs.
@@ -108,10 +121,14 @@ What helped:
   second.
 - Waiting for the last group before a sync. With syncs that take a millisecond
   longer, 16 threads went from 6,100 to 9,500 pushes per second, and 4 threads
-  from 1,850 to 2,750. With this machine's very fast syncs it was neutral, and
-  up to 15% slower with 16 threads. Real disks are more like the slow case.
+  from 1,850 to 2,750.
 - Counting the waiting consumers, so that a push makes no system call to wake
   nobody.
+
+What helped after that, compared with `ab.sh`. The ratio is the median of pairs
+of runs, with the lowest and the highest in brackets:
+
+@@TABLE@@
 
 What didn't, and was taken out again:
 
@@ -122,30 +139,85 @@ What didn't, and was taken out again:
   No better with one thread, and slower with 2 to 16.
 - Counting the threads that are in the middle of a commit, to decide how long to
   wait before a sync. Groups stayed incomplete.
+- Waking a crew like a tree, where each thread wakes two others: 4 threads went
+  from 22,000 to 14,000 pushes per second. Waking them one by one gave 5 to 18%
+  more than the first version with 16 threads, but one call for all gives more.
+- Crews that don't wait for others. They split into one of 1 and one of 15, which
+  take turns: 5,800 instead of 10,000 pushes per second with slow syncs.
+- Letting one thread do all work even if syncs are slow. The throughput was the
+  same, but messages reached consumers later: with 1,000 jobs per second and syncs
+  that take a millisecond longer, the median went from 0.19 to 0.39 ms, and the
+  99th percentile from 0.4 to 2 ms.
+- Threads that wait without sleeping for longer than 2,000 rounds, or for much
+  less. Both made 16 threads slower, since they are more than there are CPUs.
 
 ## How we know that it works
 
-- The crash tests run the real engine on a simulated disk; the
-  [README](../README.md#tests) says how. More than 400,000 random histories
-  passed during development.
-- To see whether those tests would notice, we put 14 bugs into the engine, one at
-  a time, such as leaving out a sync. The crash tests caught 11. One more is
-  caught by the tests on damaged files. The other two removed checks that others
-  back up.
-- Some histories go on after damage to data that was on disk: flipped bits, lost
-  sectors, writes that went nowhere or to the wrong place. A program that only
-  follows the format works out which commits are damaged and whether anything
-  left says so. If so, each lost message must be reported.
-- Four fuzz targets (`fuzz/`) search for trouble with coverage as a guide: the
-  same histories, damaged files with and without corrected checksums, the
-  decoders, and the public API against a model.
-- `src/proofs.rs` states what must hold for the encoding. Kani proves it for all
-  values, up to a size where there are lengths, but not for CRC-32 itself.
-- Real threads, real processes and `kill -9` are tested too. Real power loss
-  isn't: for that you need a machine to unplug.
+No single method covers everything, so this says what each one does and doesn't.
+
+**Proved for all values, with [Kani](https://model-checking.github.io/kani/)**
+(`src/proofs.rs`, 16 proofs, run by CI). They are about the encoding, not about
+the engine:
+
+- Superblocks, segment headers, frame headers and each kind of operation decode to
+  what was encoded, for every value of every field. For messages this is proved
+  with 3 bytes of payload, and any other length is only tested.
+- Decoding any bytes doesn't panic, and what comes out can be relied on: lengths
+  don't overflow, and a record lies inside its section. This is for sections of up
+  to 48 bytes of operations and 96 bytes of messages.
+- The proofs put a simple checksum in place of CRC-32. That CRC-32 itself is right
+  is not proved, but a test pins its values.
+
+**Every case, up to a size.** Within these bounds nothing is left to chance:
+
+- `src/exhaustive_tests.rs` runs the engine on a simulated disk through every
+  sequence of up to 3 operations out of 9 kinds, on a new file, on one with free
+  space and on a crowded one, and with two handles. It crashes at every write and
+  sync, with nothing or a part of the write done, and lets the power fail with
+  every mix of old and new sectors. If there are more than 512 mixes, it takes
+  those where only one sector is old or only one is new. There are also histories
+  with a second crash while the queue is opened.
+- `src/loom_tests.rs` runs 2 or 3 threads with one or two calls each in every order
+  that they can run in, with up to 2 to 4 preemptions, using
+  [loom](https://docs.rs/loom). This finds lost wake-ups, and calls that return
+  before their message is on disk. More threads, more calls and the timeouts are
+  outside of it.
+
+**Random cases.** These go much further, but prove nothing:
+
+- `src/crash_tests.rs` runs random histories with several handles on the simulated
+  disk. Processes die, the power fails, reads, writes and syncs return errors, the
+  disk is full, and clocks jump or differ. Some histories go on after damage to
+  data that was on disk: flipped bits, lost sectors, writes that went nowhere or
+  to the wrong place. A program that only follows the format works out which
+  commits are damaged and whether anything left says so. If so, each lost message
+  must be reported. @@HISTORIES@@ histories passed on the final code.
+- Four fuzz targets (`fuzz/`) search with coverage as a guide: the same histories,
+  damaged files with and without corrected checksums, the decoders, and the public
+  API against a model.
+- `tests/` has real threads, real processes and `kill -9`. One test records when
+  each call of 8 threads began and ended, and checks that the calls can have taken
+  effect one after the other (linearizability).
+
+**Tests of the tests.** We put more than 20 bugs into the engine and the thread
+code, one at a time, such as leaving out a sync or a wake-up. Those that can do
+harm were noticed by at least one of the above. A tool that changes the code at
+random (`cargo-mutants`) made 881 changes that compile, before the thread code was
+written. The tests noticed 755. Most of the others only make something slower or
+remove a check that another one backs up, and new tests cover the rest.
+
+**Not tested:** real power loss. For that you need a machine to unplug.
+
+All of this found 11 bugs in the first version, which are fixed. In 9 of them a
+damaged or crafted file made messages disappear without an error, or made two
+handles disagree. After two power cuts while a file was being created, it could
+not be opened again. And `stats` counted too much reusable space after `shrink`.
+In ordinary crashes nothing was found.
 
 ## Known limits
 
+- **After damage, messages can come twice.** If a damaged frame may have handed out
+  a message, it is delivered again, even if it had been popped or acknowledged.
 - **The last commit has no witness.** If the very last frame is damaged later, it
   looks like an unfinished write, and is dropped without an error. The same goes
   for all commits since the last sync in a queue that uses only
