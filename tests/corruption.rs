@@ -539,3 +539,63 @@ fn a_queue_that_was_never_synced_opens_with_a_damaged_first_segment() {
     let (seen, errors) = drain(&fast().open(temp.path()).unwrap());
     assert!(seen > 350 && errors == 1, "{seen} messages and {errors} errors");
 }
+
+/// Pops all messages, with their leases ended by exclusive access.
+fn count_after_reopening(path: &Path) -> (u32, u32) {
+    match Options::new().exclusive(true).open(path) {
+        Ok(queue) => drain(&queue),
+        Err(_) => (0, 1),
+    }
+}
+
+/// The disk loses the sector with the start of the first segment, and there is
+/// no other segment yet, as in any queue that has seen less than 1 MiB.
+#[test]
+#[ignore = "known bug: the queue is created anew, and all messages are gone without an error"]
+fn a_lost_first_segment_header_does_not_empty_the_queue_silently() {
+    let temp = Temp::new();
+    let queue = Queue::open(temp.path()).unwrap();
+    for i in 0..100 {
+        queue.push(&numbered(i)).unwrap();
+    }
+    drop(queue);
+    overwrite(&temp.path(), 4096, &[0; 512]);
+    let (seen, errors) = count_after_reopening(&temp.path());
+    assert!(seen == 100 || errors > 0, "{seen} of 100 messages and no error");
+}
+
+/// The same with the superblock, which takes a file of at most 8 KiB.
+#[test]
+#[ignore = "known bug: the queue is created anew, and all messages are gone without an error"]
+fn a_lost_superblock_does_not_empty_the_queue_silently() {
+    let temp = Temp::new();
+    let queue = Options::new().segment_size(SEGMENT).open(temp.path()).unwrap();
+    for i in 0..5 {
+        queue.push(&numbered(i)).unwrap();
+    }
+    drop(queue);
+    overwrite(&temp.path(), 0, &[0; 512]);
+    let (seen, errors) = count_after_reopening(&temp.path());
+    assert!(seen == 5 || errors > 0, "{seen} of 5 messages and no error");
+}
+
+/// The frame with a claim is damaged, and other consumers have moved on since.
+/// Their frames say that the cursor is past the message, so nothing reads the
+/// damaged frame again, and nobody knows that the message was only on loan.
+#[test]
+#[ignore = "known bug: the message is gone without an error"]
+fn a_damaged_claim_does_not_lose_the_message_silently() {
+    let temp = Temp::new();
+    let queue = Queue::open(temp.path()).unwrap();
+    queue.push(&numbered(0)).unwrap();
+    let claim = 4096 + 144 + (48 + 8 + numbered(0).len() as u64).next_multiple_of(8);
+    let _ = queue.claim(LONG).unwrap().unwrap().into_parts();
+    for i in 1..4 {
+        queue.push(&numbered(i)).unwrap();
+    }
+    assert_eq!(queue.pop().unwrap().unwrap().payload(), numbered(1));
+    drop(queue);
+    overwrite(&temp.path(), claim + 48, &[0xFF]); // the first byte of its body
+    let (seen, errors) = count_after_reopening(&temp.path());
+    assert!(seen == 3 || errors > 0, "{seen} of 3 messages and no error");
+}

@@ -1,15 +1,19 @@
 //! A disk in memory that, at a crash, keeps everything that was synced and an
 //! arbitrary part of what wasn't: any sector of any unsynced write may be there,
-//! in any of its versions, or missing. Also a clock and a random number
-//! generator that tests control.
+//! in any of its versions, or missing. Reads, writes and syncs can be made to
+//! fail, and data that was synced can be damaged. Also a clock and a random
+//! number generator that tests control.
 
 use std::collections::BTreeMap;
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::storage::Storage;
 
 pub(crate) const SECTOR: usize = 512;
+/// The sector that the first segment starts in.
+const FIRST_SEGMENT: usize = 4096 / SECTOR;
 
 /// A clock and a random number generator that tests seed.
 pub(crate) mod env {
@@ -17,10 +21,29 @@ pub(crate) mod env {
 
     thread_local! {
         static STATE: Cell<(u64, u64)> = const { Cell::new((1, 1)) };
+        static SKEW: Cell<i64> = const { Cell::new(0) };
     }
 
     pub(crate) fn seed(seed: u64) {
-        STATE.set((1_000_000, seed | 1));
+        STATE.set((1 << 40, seed | 1));
+        SKEW.set(0);
+    }
+
+    /// Moves the clock.
+    pub(crate) fn jump(ms: i64) {
+        let (now, x) = STATE.get();
+        STATE.set((now.saturating_add_signed(ms), x));
+    }
+
+    /// From now on, `now_ms` is this much ahead of the clock. Set before every
+    /// call, this gives each handle a clock of its own.
+    pub(crate) fn skew(ms: i64) {
+        SKEW.set(ms);
+    }
+
+    /// What `now_ms` last said, or would say if no time passed.
+    pub(crate) fn clock() -> u64 {
+        STATE.get().0.saturating_add_signed(SKEW.get())
     }
 
     pub(crate) fn random() -> u64 {
@@ -36,7 +59,7 @@ pub(crate) mod env {
         let step = u64::from(random() >> 62 == 0);
         let (now, x) = STATE.get();
         STATE.set((now + step, x));
-        now + step
+        clock()
     }
 }
 
@@ -51,7 +74,17 @@ pub(crate) struct Disk {
     pub(crate) locked: bool,
     /// The disk is full once the file is this long.
     pub(crate) max_len: Option<usize>,
-    pub(crate) fail_sync: bool,
+    /// After so many more reads, so many fail.
+    pub(crate) fail_read: Option<(usize, usize)>,
+    /// After so many more writes, one fails with only so many bytes written.
+    pub(crate) fail_write: Option<(usize, usize)>,
+    /// Syncs fail. Each sector that was waiting for one is on disk or not,
+    /// depending on a bit of this number.
+    pub(crate) fail_sync: Option<u64>,
+    /// How many syncs have failed.
+    sync_errors: u64,
+    /// What synced sectors held before the sync that changed them last.
+    replaced: BTreeMap<usize, Vec<u8>>,
     /// Die at the n-th write, sync or truncation from now: keep a copy of the
     /// disk as it was then, with the write done up to some byte.
     pub(crate) die_at: Option<(usize, usize)>,
@@ -64,6 +97,7 @@ impl Disk {
             durable: self.durable.clone(),
             current: self.current.clone(),
             versions: self.versions.clone(),
+            replaced: self.replaced.clone(),
             ..Disk::default()
         }
     }
@@ -87,16 +121,46 @@ impl Disk {
         if n == 0 {
             let mut corpse = self.image();
             if let Some((buf, offset)) = write {
-                corpse.write(&buf[..part % (buf.len() + 1)], offset);
+                let mut part = part % (buf.len() + 1);
+                let blank = |n| sector(&self.durable, n).iter().all(|&b| b == 0);
+                if blank(0) || blank(FIRST_SEGMENT) {
+                    // Creating a file relies on whole sectors. Later writes
+                    // are cut off at any byte.
+                    part = ((offset + part) / SECTOR * SECTOR).saturating_sub(offset);
+                }
+                corpse.write(&buf[..part], offset);
             }
             self.corpse = Some(Box::new(corpse));
         }
     }
 }
 
+/// An open file. Clones share what the kernel keeps for each `open`.
 #[derive(Clone, Default)]
 pub(crate) struct SimFile {
     pub(crate) disk: Arc<Mutex<Disk>>,
+    /// How many of the disk's failed syncs this file has been told about.
+    told: Arc<AtomicU64>,
+}
+
+/// Damage to a sector that was synced.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Rot {
+    /// One bit is wrong.
+    Flip(usize),
+    /// Reads as zeros.
+    Zeros,
+    /// Reads as junk.
+    Junk(u8),
+    /// The last write to it got lost: it still holds what was there before.
+    Stale,
+    /// It holds what belongs in another sector, as after a write that went to
+    /// the wrong place.
+    CopyOf(usize),
+}
+
+fn eio() -> io::Error {
+    io::Error::other("simulated I/O error")
 }
 
 pub(crate) fn sector(data: &[u8], n: usize) -> Vec<u8> {
@@ -107,7 +171,15 @@ pub(crate) fn sector(data: &[u8], n: usize) -> Vec<u8> {
 
 impl Storage for SimFile {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-        let d = self.disk.lock().unwrap();
+        let mut d = self.disk.lock().unwrap();
+        match &mut d.fail_read {
+            Some((0, 0)) | None => {}
+            Some((0, n)) => {
+                *n -= 1;
+                return Err(eio());
+            }
+            Some((wait, _)) => *wait -= 1,
+        }
         let from = (offset as usize).min(d.current.len());
         let n = buf.len().min(d.current.len() - from);
         buf[..n].copy_from_slice(&d.current[from..from + n]);
@@ -125,6 +197,13 @@ impl Storage for SimFile {
             full = offset + buf.len() > max;
             buf = &buf[..buf.len().min(max.saturating_sub(offset))];
         }
+        if let Some((wait, part)) = d.fail_write {
+            d.fail_write = wait.checked_sub(1).map(|wait| (wait, part));
+            if wait == 0 {
+                d.write(&buf[..part % (buf.len() + 1)], offset);
+                return Err(eio());
+            }
+        }
         d.write(buf, offset);
         if full { Err(io::ErrorKind::StorageFull.into()) } else { Ok(()) }
     }
@@ -134,17 +213,28 @@ impl Storage for SimFile {
         d.step(None);
         // As Linux does it, the pages count as clean after a failed sync too.
         let written = std::mem::take(&mut d.versions);
-        if d.fail_sync {
-            return Err(io::Error::other("sync failed"));
-        }
+        let fails = d.fail_sync;
         let len = d.current.len();
-        d.durable.resize(len, 0);
+        if fails.is_none() {
+            d.durable.resize(len, 0);
+        }
         for n in written.into_keys().filter(|n| n * SECTOR < len) {
+            if fails.is_some_and(|bits| bits >> (n % 64) & 1 == 0) {
+                continue;
+            }
             let range = n * SECTOR..((n + 1) * SECTOR).min(len);
+            if d.durable.len() < range.end {
+                d.durable.resize(range.end, 0);
+            }
+            let old = sector(&d.durable, n);
+            d.replaced.insert(n, old);
             let data = d.current[range.clone()].to_vec();
             d.durable[range].copy_from_slice(&data);
         }
-        Ok(())
+        d.sync_errors += u64::from(fails.is_some());
+        // Linux tells every open file about an error once, whoever synced.
+        let news = self.told.swap(d.sync_errors, Ordering::Relaxed) != d.sync_errors;
+        if news { Err(eio()) } else { Ok(()) }
     }
 
     fn len(&self) -> io::Result<u64> {
@@ -175,10 +265,60 @@ impl Storage for SimFile {
 }
 
 impl SimFile {
+    pub(crate) fn new(disk: Disk) -> SimFile {
+        SimFile { disk: Arc::new(Mutex::new(disk)), told: Arc::default() }
+    }
+
+    /// A file with this content, all of it on disk.
+    #[cfg(fuzzing)]
+    pub(crate) fn with_content(content: Vec<u8>) -> SimFile {
+        SimFile::new(Disk { durable: content.clone(), current: content, ..Disk::default() })
+    }
+
+    /// Opens the same file once more.
+    pub(crate) fn open_again(&self) -> SimFile {
+        let errors = self.disk.lock().unwrap().sync_errors;
+        SimFile { disk: self.disk.clone(), told: Arc::new(AtomicU64::new(errors)) }
+    }
+
+    /// Whether the next sync will fail because one failed for somebody else.
+    pub(crate) fn has_bad_news(&self) -> bool {
+        self.told.load(Ordering::Relaxed) != self.disk.lock().unwrap().sync_errors
+    }
+
+    /// Ends whatever failures were asked for.
+    pub(crate) fn heal(&self) {
+        let mut d = self.disk.lock().unwrap();
+        (d.max_len, d.fail_read, d.fail_write, d.fail_sync) = (None, None, None, None);
+    }
+
+    /// Damages sector `n`, for readers now and after any crash. Does nothing if
+    /// it isn't completely on disk.
+    pub(crate) fn rot(&self, n: usize, how: Rot) {
+        let mut d = self.disk.lock().unwrap();
+        let range = n * SECTOR..(n + 1) * SECTOR;
+        if range.end > d.durable.len().min(d.current.len()) || d.versions.contains_key(&n) {
+            return;
+        }
+        let mut data = sector(&d.durable, n);
+        match how {
+            Rot::Flip(bit) => data[bit / 8 % SECTOR] ^= 1 << (bit % 8),
+            Rot::Zeros => data.fill(0),
+            Rot::Junk(byte) => {
+                data.iter_mut()
+                    .enumerate()
+                    .for_each(|(i, b)| *b = byte.wrapping_add((i * 7) as u8));
+            }
+            Rot::Stale => data = d.replaced.get(&n).cloned().unwrap_or(data),
+            Rot::CopyOf(other) => data = sector(&d.durable, other),
+        }
+        d.durable[range.clone()].copy_from_slice(&data);
+        d.current[range].copy_from_slice(&data);
+    }
+
     /// The process dies: the page cache survives.
     pub(crate) fn kill(&self) -> SimFile {
-        let image = self.disk.lock().unwrap().image();
-        SimFile { disk: Arc::new(Mutex::new(image)) }
+        SimFile::new(self.disk.lock().unwrap().image())
     }
 
     /// Makes the process die in the middle of what comes next, at a write, sync
@@ -193,7 +333,7 @@ impl SimFile {
     pub(crate) fn corpse(&self) -> Option<SimFile> {
         let mut d = self.disk.lock().unwrap();
         d.die_at = None;
-        d.corpse.take().map(|c| SimFile { disk: Arc::new(Mutex::new(*c)) })
+        d.corpse.take().map(|c| SimFile::new(*c))
     }
 
     /// The power goes: each unsynced sector ends up in some version it had.
@@ -216,7 +356,7 @@ impl SimFile {
             }
             image[n * SECTOR..end].copy_from_slice(&data);
         }
-        let disk = Disk { durable: image.clone(), current: image, ..Disk::default() };
-        SimFile { disk: Arc::new(Mutex::new(disk)) }
+        let replaced = d.replaced.clone();
+        SimFile::new(Disk { durable: image.clone(), current: image, replaced, ..Disk::default() })
     }
 }

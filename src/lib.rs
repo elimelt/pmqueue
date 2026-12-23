@@ -44,7 +44,7 @@ mod message;
 mod queue;
 mod storage;
 
-#[cfg(test)]
+#[cfg(any(test, fuzzing))]
 mod crash_tests;
 #[cfg(any(fuzzing, pmqueue_internals))]
 #[doc(hidden)]
