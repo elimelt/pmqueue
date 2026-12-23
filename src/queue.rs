@@ -334,11 +334,12 @@ impl<S: Storage> Core<S> {
             serving.group = std::mem::take(&mut *self.line());
             let mut works: Vec<_> =
                 serving.group.iter().map(|t| t.start().expect("in line once")).collect();
-            let results = self.do_all(&mut engine, &mut works, false);
+            let sync = serving.group.iter().any(|t| t.sync);
+            let results = self.do_all(&mut engine, &mut works, sync);
             drop(engine);
             let news = results.iter().any(|r| matches!(r, Ok((_, Some(_)))));
             for (ticket, result) in serving.group.drain(..).zip(results) {
-                ticket.done(result.map(|(output, _)| (output, Ok(()))));
+                ticket.done(result);
             }
             if news {
                 self.wake();
@@ -406,14 +407,29 @@ impl<S: Storage> Core<S> {
 
     /// Does the work, or has another thread do it. With `sync` it is on disk
     /// afterwards.
-    fn submit(&self, mut work: Work<'_>, sync: bool) -> Result<Outcome> {
-        if sync {
-            return self
-                .crews
-                .submit(work, &self.gate, &*self.io, |part, works| self.do_part(part, works));
+    fn submit(&self, work: Work<'_>, sync: bool) -> Result<Outcome> {
+        if !sync {
+            let (output, _) = self.write(work, false)?;
+            return Ok((output, Ok(())));
         }
+        self.crews.submit(
+            work,
+            &self.gate,
+            &*self.io,
+            |part, works| self.do_part(part, works),
+            |work| {
+                let rewinds = self.gate.rewinds();
+                let result = self.write(work, true);
+                let pos = result.as_ref().ok().and_then(|(_, pos)| *pos);
+                Part { results: vec![result], last: pos.map(|pos| (pos, rewinds)) }
+            },
+        )
+    }
+
+    /// The same without the sync, but it says if there is going to be one.
+    fn write(&self, mut work: Work<'_>, sync: bool) -> Done {
         let Some(mut engine) = self.try_engine()? else {
-            return self.stand_in_line(work.into_owned());
+            return self.stand_in_line(work.into_owned(), sync);
         };
         let result = self.run(&mut engine, |e| act(e, &mut work, sync));
         drop(engine);
@@ -421,11 +437,11 @@ impl<S: Storage> Core<S> {
             self.wake();
         }
         self.leave();
-        result.map(|(output, _)| (output, Ok(())))
+        result
     }
 
-    fn stand_in_line(&self, work: Work<'static>) -> Result<Outcome> {
-        let ticket = Ticket::new(work);
+    fn stand_in_line(&self, work: Work<'static>, sync: bool) -> Done {
+        let ticket = Ticket::new(work, sync);
         self.line().push(ticket.clone());
         let mut call = Call::Serve;
         while call != Call::Done {

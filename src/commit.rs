@@ -57,6 +57,9 @@ pub(crate) enum Output {
 /// the work will survive a crash, but it is done.
 pub(crate) type Outcome = (Output, Result<()>);
 
+/// What came of some work, and how far the log goes with it if that has changed.
+pub(crate) type Done = Result<(Output, Option<Pos>)>;
+
 // ---- work that isn't synced ----
 
 /// What a thread in line is called for.
@@ -72,7 +75,7 @@ pub(crate) enum Call {
 enum Turn {
     InLine(Work<'static>),
     Running,
-    Done(Result<Outcome>),
+    Done(Done),
 }
 
 /// A thread's place in line. It gets the result there.
@@ -81,6 +84,8 @@ pub(crate) struct Ticket {
     /// The last [`Call`], or 0.
     call: AtomicU32,
     turn: Mutex<Turn>,
+    /// Whether it will be synced afterwards.
+    pub sync: bool,
 }
 
 /// Going to sleep and being woken takes longer than most work. So a thread in line
@@ -88,9 +93,9 @@ pub(crate) struct Ticket {
 const SPINS: u32 = if cfg!(all(test, loom)) { 0 } else { 2000 };
 
 impl Ticket {
-    pub fn new(work: Work<'static>) -> Arc<Ticket> {
+    pub fn new(work: Work<'static>, sync: bool) -> Arc<Ticket> {
         let (thread, turn) = (thread::current(), Mutex::new(Turn::InLine(work)));
-        Arc::new(Ticket { thread, call: AtomicU32::new(0), turn })
+        Arc::new(Ticket { thread, call: AtomicU32::new(0), turn, sync })
     }
 
     fn turn(&self) -> MutexGuard<'_, Turn> {
@@ -105,7 +110,7 @@ impl Ticket {
         }
     }
 
-    pub fn done(&self, result: Result<Outcome>) {
+    pub fn done(&self, result: Done) {
         *self.turn() = Turn::Done(result);
         self.call(Call::Done);
     }
@@ -133,7 +138,7 @@ impl Ticket {
     }
 
     /// The result, after the call for [`Call::Done`].
-    pub fn result(&self) -> Result<Outcome> {
+    pub fn result(&self) -> Done {
         match std::mem::replace(&mut *self.turn(), Turn::Running) {
             Turn::Done(result) => result,
             _ => Err(Error::Poisoned),
@@ -142,9 +147,6 @@ impl Ticket {
 }
 
 // ---- work that is synced ----
-
-/// What came of some work, and how far the log goes with it if that has changed.
-pub(crate) type Done = Result<(Output, Option<Pos>)>;
 
 /// Work that is done and not synced yet.
 #[derive(Default)]
@@ -287,13 +289,15 @@ impl Crews {
     }
 
     /// Has the work done and synced, by this thread or another. `act` does the
-    /// work of one or several threads.
+    /// work of one or several threads. So does `join_in`, with whoever else is
+    /// using the engine.
     pub fn submit(
         &self,
         work: Work<'_>,
         gate: &Gate,
         io: &impl Storage,
         act: impl Fn(&mut Part, &mut [Work<'_>]),
+        join_in: impl Fn(Work<'_>) -> Part,
     ) -> Result<Outcome> {
         let sync = || {
             let start = Instant::now();
@@ -308,9 +312,12 @@ impl Crews {
         if cfg!(all(test, loom)) {
             state.slow |= is_slow(Duration::ZERO);
         }
-        if state.slow && (state.at_work.is_some() || state.next.is_some()) {
+        if state.slow
+            && (state.at_work.is_some() || state.next.is_some())
+            && let Some(work) = work.take()
+        {
             drop(state);
-            act(&mut part, work.take().as_mut_slice());
+            part = join_in(work);
             if part.last.is_none() {
                 return outcome(part, true);
             }
