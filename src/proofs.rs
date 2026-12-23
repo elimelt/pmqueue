@@ -79,12 +79,12 @@ pub(crate) fn frame_len_is_enough(h: FrameHeader) {
     assert!(len.is_multiple_of(ALIGN as u64));
 }
 
-/// Reading operations ends, without a panic, and doesn't find more of them than
-/// there is room for.
-pub(crate) fn ops_from_anything(b: &[u8]) {
-    let mut room = b.len();
-    let done = read_ops(b, |op| {
-        room -= match op {
+/// Reading operations doesn't panic. Each step gets shorter by 5 bytes or more, so
+/// it ends. And it doesn't find more operations than there is room for.
+pub(crate) fn op_from_anything(b: &[u8]) {
+    let mut taken = 0;
+    let rest = read_op(b, &mut |op| {
+        taken += match op {
             Op::Cursor(_) => CURSOR_LEN,
             Op::Lease(..) => LEASE_ENTRY_LEN,
             Op::Ack(_) => 8,
@@ -92,9 +92,25 @@ pub(crate) fn ops_from_anything(b: &[u8]) {
             Op::Taken(_) => 5,
         };
     });
-    if b.is_empty() {
-        assert!(done.is_some());
+    if let Some(rest) = rest {
+        assert!(rest.len() + 5 <= b.len());
+        assert!(rest.len() + taken <= b.len());
     }
+}
+
+/// The same step by step to the end.
+pub(crate) fn ops_from_anything(b: &[u8]) {
+    let mut found = 0;
+    let done = read_ops(b, |_| found += 1);
+    let (mut rest, mut again) = (b, 0);
+    while !rest.is_empty() {
+        op_from_anything(rest);
+        match read_op(rest, &mut |_| again += 1) {
+            Some(r) => rest = r,
+            None => break,
+        }
+    }
+    assert!(found == again && done.is_some() == rest.is_empty());
 }
 
 /// An operation is decoded as it was encoded, and any part of it is refused.
@@ -263,13 +279,13 @@ mod harnesses {
         frame_len_is_enough(any_frame_header());
     }
 
-    /// Any 0 to 48 bytes: room for a lease, for a cursor and a NEXT, or for up
-    /// to 9 operations without entries. No operation takes less than 5 bytes.
+    /// One step in any 0 to 48 bytes: a cursor, a NEXT, a TAKEN, a lease, or up to
+    /// 5 acknowledgements. A section is read in such steps.
     #[kani::proof]
-    #[kani::unwind(11)]
-    fn ops_decode_anything() {
+    #[kani::unwind(7)]
+    fn op_decodes_anything() {
         let b: [u8; 48] = kani::any();
-        ops_from_anything(any_len(&b));
+        op_from_anything(any_len(&b));
     }
 
     /// Any cursor, cut off anywhere.

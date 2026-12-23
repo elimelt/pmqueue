@@ -347,52 +347,63 @@ pub(crate) fn put_next(out: &mut Vec<u8>, n: &Next) {
 /// Decodes a control section, calling `f` for each op. Returns `None` if it is
 /// malformed.
 pub(crate) fn read_ops(mut b: &[u8], mut f: impl FnMut(Op)) -> Option<()> {
-    fn take<'a>(b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
-        let (head, tail) = b.split_at_checked(n)?;
-        *b = tail;
-        Some(head)
-    }
-    while let Some((&tag, rest)) = b.split_first() {
-        b = rest;
-        match tag {
-            OP_CURSOR => {
-                let r = take(&mut b, CURSOR_LEN - 1)?;
-                f(Op::Cursor(Cursor {
-                    seg: u64_at(r, 0),
-                    frame: u64_at(r, 8),
-                    rec: u32_at(r, 16),
-                    id: u64_at(r, 20),
-                }));
-            }
-            OP_LEASE => {
-                let n = u32_at(take(&mut b, 4)?, 0) as usize;
-                let entries = take(&mut b, n.checked_mul(LEASE_ENTRY_LEN)?)?;
-                for r in entries.as_chunks::<LEASE_ENTRY_LEN>().0 {
-                    let lease = Lease {
-                        seg: u64_at(r, 8),
-                        frame: u64_at(r, 16),
-                        rec: u32_at(r, 24),
-                        attempts: u32_at(r, 28),
-                        deadline_ms: u64_at(r, 32),
-                    };
-                    f(Op::Lease(u64_at(r, 0), lease));
-                }
-            }
-            OP_ACK => {
-                let n = u32_at(take(&mut b, 4)?, 0) as usize;
-                for r in take(&mut b, n.checked_mul(8)?)?.as_chunks::<8>().0 {
-                    f(Op::Ack(u64::from_le_bytes(*r)));
-                }
-            }
-            OP_NEXT => {
-                let r = take(&mut b, NEXT_LEN - 1)?;
-                f(Op::Next(Next { seq: u64_at(r, 0), slot: u32_at(r, 8), slots: u32_at(r, 12) }));
-            }
-            OP_TAKEN => f(Op::Taken(u32_at(take(&mut b, TAKEN_LEN - 1)?, 0))),
-            _ => return None,
-        }
+    while !b.is_empty() {
+        b = read_op(b, &mut f)?;
     }
     Some(())
+}
+
+/// Decodes what one tag stands for, which can be several ops. Returns the rest.
+pub(crate) fn read_op<'a>(b: &'a [u8], f: &mut impl FnMut(Op)) -> Option<&'a [u8]> {
+    let (&tag, b) = b.split_first()?;
+    let rest = match tag {
+        OP_CURSOR => {
+            let (r, rest) = b.split_at_checked(CURSOR_LEN - 1)?;
+            f(Op::Cursor(Cursor {
+                seg: u64_at(r, 0),
+                frame: u64_at(r, 8),
+                rec: u32_at(r, 16),
+                id: u64_at(r, 20),
+            }));
+            rest
+        }
+        OP_LEASE => {
+            let (n, b) = b.split_at_checked(4)?;
+            let len = (u32_at(n, 0) as usize).checked_mul(LEASE_ENTRY_LEN)?;
+            let (entries, rest) = b.split_at_checked(len)?;
+            for r in entries.as_chunks::<LEASE_ENTRY_LEN>().0 {
+                let lease = Lease {
+                    seg: u64_at(r, 8),
+                    frame: u64_at(r, 16),
+                    rec: u32_at(r, 24),
+                    attempts: u32_at(r, 28),
+                    deadline_ms: u64_at(r, 32),
+                };
+                f(Op::Lease(u64_at(r, 0), lease));
+            }
+            rest
+        }
+        OP_ACK => {
+            let (n, b) = b.split_at_checked(4)?;
+            let (ids, rest) = b.split_at_checked((u32_at(n, 0) as usize).checked_mul(8)?)?;
+            for id in ids.as_chunks::<8>().0 {
+                f(Op::Ack(u64::from_le_bytes(*id)));
+            }
+            rest
+        }
+        OP_NEXT => {
+            let (r, rest) = b.split_at_checked(NEXT_LEN - 1)?;
+            f(Op::Next(Next { seq: u64_at(r, 0), slot: u32_at(r, 8), slots: u32_at(r, 12) }));
+            rest
+        }
+        OP_TAKEN => {
+            let (r, rest) = b.split_at_checked(TAKEN_LEN - 1)?;
+            f(Op::Taken(u32_at(r, 0)));
+            rest
+        }
+        _ => return None,
+    };
+    Some(rest)
 }
 
 /// Appends one record. `time_ms` is given exactly when the frame has `FLAG_TIMES`.
