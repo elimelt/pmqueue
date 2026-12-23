@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, TryLockError};
 use std::time::{Duration, Instant};
 
-use crate::commit::{Call, Gate, Outcome, Output, Ticket, Work};
+use crate::commit::{Call, Crews, Gate, Outcome, Output, Ticket, Work};
 use crate::engine::{Batch, Config, Engine, Pos, Receipt, Stats};
 use crate::env;
 use crate::error::{Error, Result};
@@ -153,6 +153,7 @@ pub(crate) struct Core<S> {
     /// of the engine looks here afterwards, and whoever adds something tries the
     /// engine again afterwards, so nothing is forgotten here.
     line: Mutex<Vec<Arc<Ticket>>>,
+    crews: Crews,
     io: Arc<S>,
     gate: Arc<Gate>,
     uuid: u64,
@@ -259,6 +260,7 @@ impl<S: Storage> Core<S> {
             uuid: engine.uuid(),
             engine: Mutex::new(engine),
             line: Mutex::new(Vec::new()),
+            crews: Crews::default(),
             io,
             gate,
             shared: !options.exclusive,
@@ -307,7 +309,7 @@ impl<S: Storage> Core<S> {
     /// Does the work of those who came while this thread had the engine.
     fn leave(&self) {
         if let Some(engine) = self.next_engine(0) {
-            self.serve(engine, None);
+            self.serve(engine);
         }
     }
 
@@ -323,27 +325,24 @@ impl<S: Storage> Core<S> {
         self.try_engine().ok().flatten()
     }
 
-    /// Does what is in line. `own` is the ticket of this thread, if it has one.
-    fn serve(&self, engine: MutexGuard<'_, Engine<S>>, own: Option<&Arc<Ticket>>) {
+    /// Does what is in line.
+    fn serve(&self, engine: MutexGuard<'_, Engine<S>>) {
         let mut serving = Serving { core: self, group: Vec::new(), done: false };
         // From here on, so that it is let go before `serving`.
         let mut engine = engine;
         for rounds in 1.. {
             serving.group = std::mem::take(&mut *self.line());
-            let results = self.do_all(&mut engine, &serving.group);
+            let mut works: Vec<_> =
+                serving.group.iter().map(|t| t.start().expect("in line once")).collect();
+            let results = self.do_all(&mut engine, &mut works, false);
             drop(engine);
-            let (mut written, mut news) = (Vec::new(), false);
-            for (ticket, (sync, result)) in serving.group.drain(..).zip(results) {
-                news |= result.as_ref().is_ok_and(|(_, pos)| pos.is_some());
-                match result {
-                    Ok((output, Some(pos))) if sync => written.push((ticket, output, pos)),
-                    result => ticket.done(result.map(|(output, _)| (output, Ok(())))),
-                }
+            let news = results.iter().any(|r| matches!(r, Ok((_, Some(_)))));
+            for (ticket, result) in serving.group.drain(..).zip(results) {
+                ticket.done(result.map(|(output, _)| (output, Ok(()))));
             }
             if news {
                 self.wake();
             }
-            self.gate.enroll(written, own);
             match self.next_engine(rounds) {
                 Some(next) => engine = next,
                 None => break,
@@ -352,81 +351,104 @@ impl<S: Storage> Core<S> {
         serving.done = true;
     }
 
-    /// Does the work of all tickets under one lock and with as few writes as
-    /// possible. Returns for each whether it has to be synced, and the result.
-    fn do_all(&self, engine: &mut Engine<S>, group: &[Arc<Ticket>]) -> Vec<(bool, Done)> {
-        let mut works: Vec<_> = group.iter().map(|t| t.start().expect("in line once")).collect();
-        let mut results: Vec<(bool, Done)> = Vec::with_capacity(works.len());
+    /// Does the work of several threads under one lock and with as few writes as
+    /// possible.
+    fn do_all(&self, engine: &mut Engine<S>, works: &mut [Work<'_>], sync: bool) -> Vec<Done> {
+        let mut results: Vec<Done> = Vec::with_capacity(works.len());
         let ran = self.run(engine, |engine| {
-            engine.hold(true)?;
-            for (work, sync) in &mut works {
+            engine.hold(works.len() > 1)?;
+            for work in &mut *works {
                 if engine.is_suspect() {
                     break;
                 }
-                results.push((*sync, act(engine, work, *sync)));
+                results.push(act(engine, work, sync));
             }
             let flushed = engine.hold(false);
-            if let Err(e) = flushed
-                .as_ref()
-                .map_err(Error::again)
-                .and_then(|()| if engine.is_suspect() { Err(Error::SyncFailed) } else { Ok(()) })
-            {
+            if flushed.is_err() || engine.is_suspect() {
                 // What was only held is lost, whatever the engine said of it.
                 let written = engine.written();
-                for (_, result) in &mut results {
+                for result in &mut results {
                     if matches!(result, Ok((_, Some(pos))) if *pos > written) {
-                        *result = Err(flushed.as_ref().map_or_else(Error::again, |()| e.again()));
+                        *result = Err(flushed.as_ref().map_or_else(Error::again, |()| Error::Busy));
                     }
                 }
                 // The others one by one.
-                for (work, sync) in &mut works[results.len()..] {
-                    let result = engine.catch_up(false).and_then(|()| act(engine, work, *sync));
-                    results.push((*sync, result));
+                for work in &mut works[results.len()..] {
+                    results.push(engine.catch_up(false).and_then(|()| act(engine, work, sync)));
                 }
             }
             Ok(())
         });
         if let Err(e) = ran {
-            results.extend(works[results.len()..].iter().map(|(_, sync)| (*sync, Err(e.again()))));
+            results.extend(works[results.len()..].iter().map(|_| Err(e.again())));
         }
         results
     }
 
-    /// Does the work, through the engine at once if it is free, and otherwise in
-    /// line. With `sync` it is on disk afterwards.
+    /// Does the work, which `sync_part` then syncs.
+    fn do_part(&self, part: &mut Part, works: &mut [Work<'_>]) {
+        let Ok(mut engine) = self.engine.lock() else {
+            part.results.extend(works.iter().map(|_| Err(Error::Poisoned)));
+            return;
+        };
+        let results = self.do_all(&mut engine, works, true);
+        let rewinds = self.gate.rewinds();
+        drop(engine);
+        let last = results.iter().filter_map(|r| r.as_ref().ok()?.1).max();
+        if let Some(last) = last {
+            let (pos, before) = part.last.unwrap_or((last, rewinds));
+            part.last = Some((pos.max(last), before));
+            self.wake();
+        }
+        part.results.extend(results);
+        self.leave();
+    }
+
+    fn sync_part(&self, part: Part) -> (Vec<Result<Outcome>>, Duration) {
+        let start = Instant::now();
+        let ok = part
+            .last
+            .is_none_or(|(pos, rewinds)| self.gate.sync_to(pos, rewinds, &*self.io).is_ok());
+        let took = start.elapsed();
+        let outcome = |(output, pos): (Output, Option<Pos>)| {
+            (output, if ok || pos.is_none() { Ok(()) } else { Err(Error::SyncFailed) })
+        };
+        (part.results.into_iter().map(|r| r.map(outcome)).collect(), took)
+    }
+
+    /// Does the work, or has another thread do it. With `sync` it is on disk
+    /// afterwards.
     fn submit(&self, mut work: Work<'_>, sync: bool) -> Result<Outcome> {
+        if sync {
+            return self.crews.submit(
+                work,
+                |part, works| self.do_part(part, works),
+                |part| self.sync_part(part),
+            );
+        }
         let Some(mut engine) = self.try_engine()? else {
-            return self.stand_in_line(work.into_owned(), sync);
+            return self.stand_in_line(work.into_owned());
         };
         let result = self.run(&mut engine, |e| act(e, &mut work, sync));
         drop(engine);
-        let pos = result.as_ref().ok().and_then(|(_, pos)| *pos);
-        // First in line for the next sync, as others may be waiting for it.
-        let role = pos.filter(|_| sync).map(|pos| self.gate.begin(pos));
-        if pos.is_some() {
+        if matches!(result, Ok((_, Some(_)))) {
             self.wake();
         }
         self.leave();
-        let synced = role.map_or(Ok(()), |role| self.gate.finish(role, &*self.io));
-        result.map(|(output, _)| (output, synced))
+        result.map(|(output, _)| (output, Ok(())))
     }
 
-    fn stand_in_line(&self, work: Work<'static>, sync: bool) -> Result<Outcome> {
-        let ticket = Ticket::new(work, sync);
+    fn stand_in_line(&self, work: Work<'static>) -> Result<Outcome> {
+        let ticket = Ticket::new(work);
         self.line().push(ticket.clone());
         let mut call = Call::Serve;
-        loop {
-            match call {
-                Call::Done => return ticket.result(),
-                Call::Lead => drop(self.gate.lead(&*self.io, None)),
-                Call::Serve => {
-                    if let Some(engine) = self.try_engine()? {
-                        self.serve(engine, Some(&ticket));
-                    }
-                }
+        while call != Call::Done {
+            if let Some(engine) = self.try_engine()? {
+                self.serve(engine);
             }
             call = ticket.wait();
         }
+        ticket.result()
     }
 
     /// Makes waiting consumers look again. Without any, this saves the system
@@ -548,10 +570,16 @@ impl<S: Storage> Core<S> {
     }
 
     pub fn sync(&self) -> Result<()> {
-        // Through `with`, so that it covers what other handles wrote as well.
-        let pos = self.with(|e| Ok(e.tail()))?;
-        self.gate.finish(self.gate.begin(pos), &*self.io)
+        self.submit(Work::Nothing, true)?.1
     }
+}
+
+/// Work that is done and not synced yet.
+#[derive(Default)]
+struct Part {
+    results: Vec<Done>,
+    /// How far the log goes with it, and how many rewinds there had been.
+    last: Option<(Pos, u32)>,
 }
 
 /// What came of some work, and how far the log goes with it if that has changed.
@@ -577,6 +605,8 @@ fn act<S: Storage>(engine: &mut Engine<S>, work: &mut Work<'_>, sync: bool) -> D
             let (n, pos) = engine.ack(receipts, sync)?;
             Ok((Output::Acked(n), pos))
         }
+        // The engine is up to date, so this covers what other handles wrote.
+        Work::Nothing => Ok((Output::Nothing, Some(engine.tail()))),
     }
 }
 

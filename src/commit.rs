@@ -1,9 +1,12 @@
 //! How threads that use a queue at the same time help each other.
 //!
-//! Only one thread at a time can use the engine. The others stand in line, and
-//! whoever has the engine does their work as well, under one lock on the file and
-//! with one write. In the same way one thread syncs for all whose work is written
-//! by then. A thread sleeps at most until its work is done, whoever did it.
+//! Only one thread at a time can use the engine. For work that isn't synced, the
+//! others stand in line, and whoever has the engine does their work as well,
+//! under one lock on the file and with one write.
+//!
+//! Work that has to be synced takes much longer. All who come during one sync form
+//! a crew. The first of them does the work of all as soon as that sync is over,
+//! and then syncs once for all.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -13,17 +16,18 @@ use crate::engine::{Batch, Pos, Receipt};
 use crate::error::{Error, Result};
 use crate::message::Message;
 use crate::storage::Storage;
-use crate::sync::{AtomicBool, AtomicU32, Mutex, MutexGuard, Ordering, Thread, thread};
-
-/// A sync waits for more threads to join it for at most this fraction of the
-/// time that the last one took.
-const PATIENCE: u32 = 2;
+use crate::sync::{AtomicBool, AtomicU32, Event, Mutex, MutexGuard, Ordering, Thread, thread};
 
 /// Something to do with the engine.
 pub(crate) enum Work<'a> {
     Push(Batch),
-    Take { max: usize, lease_ms: Option<u64> },
+    Take {
+        max: usize,
+        lease_ms: Option<u64>,
+    },
     Ack(Cow<'a, [Receipt]>),
+    /// Only wants all that is written to be synced.
+    Nothing,
 }
 
 impl Work<'_> {
@@ -32,6 +36,7 @@ impl Work<'_> {
             Work::Push(batch) => Work::Push(batch),
             Work::Take { max, lease_ms } => Work::Take { max, lease_ms },
             Work::Ack(receipts) => Work::Ack(Cow::Owned(receipts.into_owned())),
+            Work::Nothing => Work::Nothing,
         }
     }
 }
@@ -43,9 +48,16 @@ pub(crate) enum Output {
     One(Option<Message>),
     Many(Vec<Message>),
     Acked(usize),
+    Nothing,
 }
 
-/// What a thread that waits is called for.
+/// The output, and how the sync went. After one that failed it is unknown whether
+/// the work will survive a crash, but it is done.
+pub(crate) type Outcome = (Output, Result<()>);
+
+// ---- work that isn't synced ----
+
+/// What a thread in line is called for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub(crate) enum Call {
@@ -53,20 +65,13 @@ pub(crate) enum Call {
     Done = 1,
     /// Work is in line, its own maybe, and nobody has the engine.
     Serve = 2,
-    /// Its work is written, and nobody is syncing.
-    Lead = 3,
 }
 
 enum Turn {
-    InLine(Work<'static>, bool),
+    InLine(Work<'static>),
     Running,
-    Written(Output),
     Done(Result<Outcome>),
 }
-
-/// The output, and how the sync went. After one that failed it is unknown whether
-/// the work will survive a crash, but it is done.
-pub(crate) type Outcome = (Output, Result<()>);
 
 /// A thread's place in line. It gets the result there.
 pub(crate) struct Ticket {
@@ -76,43 +81,30 @@ pub(crate) struct Ticket {
     turn: Mutex<Turn>,
 }
 
-impl Ticket {
-    pub fn new(work: Work<'static>, sync: bool) -> Arc<Ticket> {
-        Ticket::with(Turn::InLine(work, sync))
-    }
+/// Going to sleep and being woken takes longer than most work. So a thread in line
+/// first looks this many times whether it is done, for 10 to 100 microseconds.
+const SPINS: u32 = if cfg!(loom) { 0 } else { 2000 };
 
-    fn with(turn: Turn) -> Arc<Ticket> {
-        let thread = thread::current();
-        Arc::new(Ticket { thread, call: AtomicU32::new(0), turn: Mutex::new(turn) })
+impl Ticket {
+    pub fn new(work: Work<'static>) -> Arc<Ticket> {
+        let (thread, turn) = (thread::current(), Mutex::new(Turn::InLine(work)));
+        Arc::new(Ticket { thread, call: AtomicU32::new(0), turn })
     }
 
     fn turn(&self) -> MutexGuard<'_, Turn> {
         self.turn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Takes the work, and whether it has to be synced.
-    pub fn start(&self) -> Option<(Work<'static>, bool)> {
+    /// Takes the work.
+    pub fn start(&self) -> Option<Work<'static>> {
         match std::mem::replace(&mut *self.turn(), Turn::Running) {
-            Turn::InLine(work, sync) => Some((work, sync)),
+            Turn::InLine(work) => Some(work),
             _ => None,
         }
     }
 
-    fn written(&self, output: Output) {
-        *self.turn() = Turn::Written(output);
-    }
-
     pub fn done(&self, result: Result<Outcome>) {
         *self.turn() = Turn::Done(result);
-        self.call(Call::Done);
-    }
-
-    fn synced(&self, ok: bool) {
-        let mut turn = self.turn();
-        if let Turn::Written(output) = std::mem::replace(&mut *turn, Turn::Running) {
-            *turn = Turn::Done(Ok((output, if ok { Ok(()) } else { Err(Error::SyncFailed) })));
-        }
-        drop(turn);
         self.call(Call::Done);
     }
 
@@ -121,15 +113,13 @@ impl Ticket {
         self.thread.unpark();
     }
 
-    /// Sleeps until there is a call.
+    /// Waits until there is a call.
     pub fn wait(&self) -> Call {
-        // Going to sleep and waking up takes longer than most work.
-        let mut spins = if cfg!(loom) { 0 } else { SPINS };
+        let mut spins = SPINS;
         loop {
             match self.call.swap(0, Ordering::Acquire) {
                 1 => return Call::Done,
                 2 => return Call::Serve,
-                3 => return Call::Lead,
                 _ if spins > 0 => {
                     spins -= 1;
                     std::hint::spin_loop();
@@ -148,15 +138,201 @@ impl Ticket {
     }
 }
 
-const SPINS: u32 = 100;
+// ---- work that is synced ----
 
-/// Tracks how much of the log is on disk and lets threads share syncs.
+/// A crew waits for more threads to join it for at most this fraction of the time
+/// that the last sync took.
+const PATIENCE: u32 = 2;
+/// Syncs that are faster than this are over before the threads have been woken and
+/// are back, so waiting for them costs more than another sync.
+const FAST: Duration = Duration::from_micros(250);
+
+/// Threads that share a sync.
+struct Crew {
+    /// The one that does the work.
+    leader: Thread,
+    jobs: Mutex<Vec<Job>>,
+    /// Set when all is done and synced.
+    over: Arc<Event>,
+}
+
+enum Job {
+    Todo(Work<'static>),
+    Done(Result<Outcome>),
+}
+
+impl Crew {
+    fn jobs(&self) -> MutexGuard<'_, Vec<Job>> {
+        // Nothing panics while holding this lock.
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn result(&self, n: usize) -> Result<Outcome> {
+        // Without a result, the leader has panicked.
+        match self.jobs().get_mut(n) {
+            Some(job) => match std::mem::replace(job, Job::Done(Err(Error::Poisoned))) {
+                Job::Done(result) => result,
+                Job::Todo(_) => Err(Error::Poisoned),
+            },
+            None => Err(Error::Poisoned),
+        }
+    }
+}
+
+/// Lets one thread at a time work and sync, for all who came before it began.
+#[derive(Default)]
+pub(crate) struct Crews {
+    state: Mutex<CrewsState>,
+}
+
+#[derive(Default)]
+struct CrewsState {
+    /// Set when the crew, or the single thread, that is at work will be done.
+    /// `None` if there isn't any.
+    at_work: Option<Arc<Event>>,
+    next: Option<Arc<Crew>>,
+    /// How many are likely to join the next crew, and how long to wait for them.
+    expected: usize,
+    patience: Duration,
+    /// Whether the last sync was fast.
+    fast: bool,
+}
+
+/// Held by whoever is at work. Dropping it lets the next crew begin.
+struct Shift<'a> {
+    crews: &'a Crews,
+    over: Arc<Event>,
+    size: usize,
+    /// How long the sync took.
+    took: Duration,
+}
+
+impl Drop for Shift<'_> {
+    fn drop(&mut self) {
+        let mut state = self.crews.lock();
+        // Those who are done now are likely to be back with their next commit in a
+        // moment. If the next crew doesn't wait for them, the threads fall into two
+        // groups that take turns, and wait twice as long.
+        state.expected = self.size + state.next.as_ref().map_or(0, |crew| crew.jobs().len());
+        state.patience = (self.took / PATIENCE).min(Duration::from_millis(1));
+        state.fast = self.took < FAST;
+        if state.next.is_none() {
+            state.at_work = None;
+        }
+        drop(state);
+        self.over.set();
+    }
+}
+
+impl Crews {
+    fn lock(&self) -> MutexGuard<'_, CrewsState> {
+        // Nothing panics while holding this lock.
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Has the work done and synced, by this thread or another. `act` does the
+    /// work of one or several threads, which may take several calls. Then `sync`
+    /// returns all results, and how long the sync took.
+    pub fn submit<P: Default>(
+        &self,
+        work: Work<'_>,
+        act: impl Fn(&mut P, &mut [Work<'_>]),
+        sync: impl FnOnce(P) -> (Vec<Result<Outcome>>, Duration),
+    ) -> Result<Outcome> {
+        let mut state = self.lock();
+        if state.at_work.is_none() && state.next.is_none() && (state.expected <= 1 || state.fast) {
+            // Alone.
+            let over = Arc::new(Event::default());
+            state.at_work = Some(over.clone());
+            drop(state);
+            let mut shift = Shift { crews: self, over, size: 1, took: Duration::ZERO };
+            let mut part = P::default();
+            act(&mut part, &mut [work]);
+            let (mut results, took) = sync(part);
+            shift.took = took;
+            return results.pop().unwrap_or(Err(Error::Poisoned));
+        }
+        if let Some(crew) = state.next.clone() {
+            let mut jobs = crew.jobs();
+            jobs.push(Job::Todo(work.into_owned()));
+            let n = jobs.len();
+            drop(jobs);
+            if n == state.expected {
+                crew.leader.unpark();
+            }
+            drop(state);
+            crew.over.wait();
+            return crew.result(n - 1);
+        }
+        let crew = Arc::new(Crew {
+            leader: thread::current(),
+            // The leader's own job, which it does right away.
+            jobs: Mutex::new(vec![Job::Todo(Work::Nothing)]),
+            over: Arc::new(Event::default()),
+        });
+        state.next = Some(crew.clone());
+        let (at_work, fast) = (state.at_work.clone(), state.fast);
+        drop(state);
+
+        let mut part = P::default();
+        act(&mut part, &mut [work]);
+        if let Some(over) = at_work {
+            let start = Instant::now();
+            while fast && !cfg!(loom) && !over.is_set() && start.elapsed() < FAST {
+                std::thread::yield_now();
+            }
+            over.wait();
+        }
+        self.wait_for_others(&crew);
+        let mut state = self.lock();
+        // From here on nobody can join any more.
+        state.next = None;
+        state.at_work = Some(crew.over.clone());
+        drop(state);
+        let jobs = std::mem::take(&mut *crew.jobs());
+        let mut shift =
+            Shift { crews: self, over: crew.over.clone(), size: jobs.len(), took: Duration::ZERO };
+        let todo = |job| match job {
+            Job::Todo(work) => work,
+            Job::Done(_) => Work::Nothing,
+        };
+        let mut works: Vec<_> = jobs.into_iter().skip(1).map(todo).collect();
+        if !works.is_empty() {
+            act(&mut part, &mut works);
+        }
+        let (results, took) = sync(part);
+        shift.took = took;
+        *crew.jobs() = results.into_iter().map(Job::Done).collect();
+        drop(shift);
+        crew.result(0)
+    }
+
+    fn wait_for_others(&self, crew: &Crew) {
+        if cfg!(loom) {
+            // Has no clock.
+            return;
+        }
+        let state = self.lock();
+        let (expected, patience) = (state.expected, state.patience);
+        drop(state);
+        let start = Instant::now();
+        while crew.jobs().len() < expected {
+            let waited = start.elapsed();
+            let Some(left) = patience.checked_sub(waited) else { break };
+            if waited < Duration::from_micros(30) {
+                std::thread::yield_now();
+            } else {
+                std::thread::park_timeout(left);
+            }
+        }
+    }
+}
+
+/// Tracks how much of the log is on disk.
 #[derive(Default)]
 pub(crate) struct Gate {
     state: Mutex<GateState>,
     failed: AtomicBool,
-    /// Counts what is written and has to be synced, wrapping around.
-    arrived: AtomicU32,
     /// Held during a sync. The kernel reports a failed write to one sync only,
     /// so with two at once the wrong one might hear of it.
     one_sync: Mutex<()>,
@@ -167,23 +343,6 @@ struct GateState {
     durable: Pos,
     /// Goes up when the log turns out to be shorter than was thought.
     rewinds: u32,
-    /// Somebody is syncing, or has been called to.
-    syncing: bool,
-    /// Threads whose work is written up to these positions.
-    waiting: Vec<(Arc<Ticket>, Pos)>,
-    /// Value of `arrived` that the next sync should wait for, for so long.
-    expected: u32,
-    patience: Duration,
-    /// The thread that is doing so, asleep.
-    sleeper: Option<Thread>,
-}
-
-/// What a thread has to do so that its own work is on disk.
-pub(crate) enum Role {
-    Nothing,
-    /// Sync up to this position, and for others too.
-    Lead(Pos),
-    Wait(Arc<Ticket>),
 }
 
 impl Gate {
@@ -198,6 +357,10 @@ impl Gate {
 
     pub fn durable(&self) -> Pos {
         self.lock().durable
+    }
+
+    pub fn rewinds(&self) -> u32 {
+        self.lock().rewinds
     }
 
     pub fn raise(&self, pos: Pos) {
@@ -223,125 +386,14 @@ impl Gate {
         })
     }
 
-    /// Says that this thread has written up to `pos` and wants that on disk.
-    pub fn begin(&self, pos: Pos) -> Role {
+    /// Syncs what was written before this. That goes up to `pos`, unless the log
+    /// has been rewound since there were so many `rewinds`.
+    pub fn sync_to(&self, pos: Pos, rewinds: u32, io: &impl Storage) -> Result<()> {
+        self.sync_now(io)?;
         let mut g = self.lock();
-        if g.durable >= pos {
-            return Role::Nothing;
+        if g.rewinds == rewinds {
+            g.durable = g.durable.max(pos);
         }
-        self.count(&mut g, 1);
-        if !g.syncing {
-            g.syncing = true;
-            return Role::Lead(pos);
-        }
-        let ticket = Ticket::with(Turn::Written(Output::Acked(0)));
-        g.waiting.push((ticket.clone(), pos));
-        Role::Wait(ticket)
-    }
-
-    /// Returns once that is so.
-    pub fn finish(&self, role: Role, io: &impl Storage) -> Result<()> {
-        match role {
-            Role::Nothing => Ok(()),
-            Role::Lead(pos) => self.lead(io, Some(pos)),
-            Role::Wait(ticket) => {
-                while ticket.wait() != Call::Done {
-                    let _ = self.lead(io, None);
-                }
-                ticket.result()?.1
-            }
-        }
-    }
-
-    /// The same for work that was done for others. `own` is the ticket of this
-    /// thread, if it has one; that should be called to sync first.
-    pub fn enroll(&self, written: Vec<(Arc<Ticket>, Output, Pos)>, own: Option<&Arc<Ticket>>) {
-        if written.is_empty() {
-            return;
-        }
-        let mut g = self.lock();
-        self.count(&mut g, written.len() as u32);
-        for (ticket, output, pos) in written {
-            ticket.written(output);
-            g.waiting.push((ticket, pos));
-        }
-        if !g.syncing {
-            g.syncing = true;
-            let mine =
-                g.waiting.iter().position(|(t, _)| own.is_some_and(|own| Arc::ptr_eq(t, own)));
-            g.waiting[mine.unwrap_or(0)].0.call(Call::Lead);
-        }
-    }
-
-    fn count(&self, g: &mut GateState, n: u32) {
-        let arrived = self.arrived.fetch_add(n, Ordering::Relaxed).wrapping_add(n);
-        if g.expected.wrapping_sub(arrived) as i32 <= 0
-            && let Some(sleeper) = g.sleeper.take()
-        {
-            sleeper.unpark();
-        }
-    }
-
-    /// Syncs for all who are waiting, and up to `own` for a thread that isn't
-    /// among them. Then calls somebody to sync for those who have come since.
-    pub fn lead(&self, io: &impl Storage, own: Option<Pos>) -> Result<()> {
-        self.wait_for_others();
-        let mut g = self.lock();
-        let group = std::mem::take(&mut g.waiting);
-        let rewinds = g.rewinds;
-        drop(g);
-        let size = group.len() as u32 + u32::from(own.is_some());
-        let target = group.iter().map(|&(_, pos)| pos).chain(own).max().unwrap_or_default();
-        let start = Instant::now();
-        let result = self.sync_now(io);
-
-        let mut g = self.lock();
-        if result.is_ok() && g.rewinds == rewinds {
-            g.durable = g.durable.max(target);
-        }
-        // A lone thread is its own next leader and needs no waiting for.
-        let others = if size > 1 { size } else { 0 };
-        g.expected = self.arrived.load(Ordering::Relaxed).wrapping_add(others);
-        g.patience = (start.elapsed() / PATIENCE).min(Duration::from_millis(1));
-        g.syncing = !g.waiting.is_empty();
-        if let Some((next, _)) = g.waiting.first() {
-            next.call(Call::Lead);
-        }
-        drop(g);
-        for (ticket, _) in group {
-            ticket.synced(result.is_ok());
-        }
-        result
-    }
-
-    /// The threads that the last sync served are likely to be back with their
-    /// next commit in a moment. If this sync doesn't wait for them, the threads
-    /// fall into two groups that take turns, and wait twice as long.
-    fn wait_for_others(&self) {
-        if cfg!(loom) {
-            // Has no clock.
-            return;
-        }
-        let g = self.lock();
-        let (expected, patience) = (g.expected, g.patience);
-        drop(g);
-        let missing = || expected.wrapping_sub(self.arrived.load(Ordering::Relaxed)) as i32 > 0;
-        let start = Instant::now();
-        while missing() {
-            let Some(left) = patience.checked_sub(start.elapsed()) else { break };
-            if start.elapsed() < Duration::from_micros(30) {
-                std::thread::yield_now();
-                continue;
-            }
-            let mut g = self.lock();
-            if missing() {
-                g.sleeper = Some(thread::current());
-                drop(g);
-                #[cfg(not(loom))]
-                thread::park_timeout(left);
-                let _ = left;
-            }
-        }
-        self.lock().sleeper = None;
+        Ok(())
     }
 }
