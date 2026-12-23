@@ -247,8 +247,7 @@ fn check_order(mut calls: Vec<Call>, total: u64) {
     let mut spans: Vec<(u64, u64)> = Vec::new();
     for (from, to) in there {
         match spans.last_mut() {
-            // Moments are whole numbers, and no two events share one.
-            Some(last) if from <= last.1 + 1 => last.1 = last.1.max(to),
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
             _ => spans.push((from, to)),
         }
     }
@@ -349,8 +348,8 @@ fn the_check_of_the_order_finds_every_kind_of_mistake() {
         vec![
             call(true, 1..2, 0, 1),
             call(false, 0..0, 2, 9),
-            call(false, 1..2, 3, 6),
-            call(true, 2..3, 4, 7),
+            call(false, 1..2, 4, 6),
+            call(true, 2..3, 3, 5),
             call(false, 2..3, 10, 11),
         ],
         2,
