@@ -3,9 +3,10 @@
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use pmqueue::{Durability, NewMessage, Options};
+use pmqueue::{Delivery, Durability, NewMessage, Options};
 use queue_file::QueueFile;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 
@@ -34,6 +35,29 @@ pub trait Handle: Send {
     fn sync(&mut self) -> Result<()>;
 }
 
+/// One worker's access to a queue whose messages are borrowed, dealt with and
+/// then acknowledged.
+pub trait Jobs: Send {
+    /// Adds one message in a commit of its own.
+    fn push(&mut self, payload: &[u8]) -> Result<()>;
+    /// Adds all messages in one commit.
+    fn push_batch(&mut self, payloads: &[Vec<u8>]) -> Result<()>;
+    /// Borrows the message at the front, and waits up to `timeout` for one.
+    fn claim(&mut self, timeout: Duration, f: &mut dyn FnMut(&[u8])) -> Result<Option<Ticket>>;
+    /// Removes a borrowed message for good.
+    fn ack(&mut self, ticket: Ticket) -> Result<()>;
+    /// Passes every message to `f`, for checks. May use the queue up.
+    fn read_all(&mut self, f: &mut dyn FnMut(&[u8])) -> Result<()>;
+    /// Puts everything on disk.
+    fn sync(&mut self) -> Result<()>;
+}
+
+/// What a worker needs to acknowledge a message.
+pub enum Ticket {
+    Pmqueue(Delivery),
+    Sqlite { id: i64, attempts: i64 },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Engine {
     Pmqueue,
@@ -60,6 +84,7 @@ pub struct Opener {
     synced: bool,
     shared: Option<pmqueue::Queue>,
     engine: Engine,
+    bell: Arc<Bell>,
 }
 
 impl Opener {
@@ -76,7 +101,7 @@ impl Opener {
             ),
             _ => None,
         };
-        Ok(Opener { path: path.to_owned(), synced, shared, engine })
+        Ok(Opener { path: path.to_owned(), synced, shared, engine, bell: Arc::default() })
     }
 
     pub fn handle(&self) -> Result<Box<dyn Handle>> {
@@ -84,6 +109,16 @@ impl Opener {
             (Some(q), _) => Box::new(q.clone()),
             (None, Engine::Sqlite) => Box::new(Sqlite::open(&self.path, self.synced)?),
             (None, _) => Box::new(Tape::open(&self.path, self.synced)?),
+        })
+    }
+
+    pub fn jobs(&self) -> Result<Box<dyn Jobs>> {
+        Ok(match (&self.shared, self.engine) {
+            (Some(q), _) => Box::new(q.clone()),
+            (None, Engine::Sqlite) => {
+                Box::new(SqliteJobs::open(&self.path, self.synced, self.bell.clone())?)
+            }
+            (None, _) => return Err("this engine has no claim".into()),
         })
     }
 }
@@ -122,7 +157,7 @@ impl Handle for pmqueue::Queue {
 
     fn claim_ack(&mut self, max: usize, f: &mut dyn FnMut(&[u8])) -> Result<usize> {
         if max == 1 {
-            let Some(delivery) = self.claim(LEASE)? else { return Ok(0) };
+            let Some(delivery) = pmqueue::Queue::claim(self, LEASE)? else { return Ok(0) };
             f(&delivery);
             delivery.ack()?;
             return Ok(1);
@@ -150,6 +185,37 @@ impl Handle for pmqueue::Queue {
     }
 }
 
+impl Jobs for pmqueue::Queue {
+    fn push(&mut self, payload: &[u8]) -> Result<()> {
+        Handle::push(self, payload)
+    }
+
+    fn push_batch(&mut self, payloads: &[Vec<u8>]) -> Result<()> {
+        Handle::push_batch(self, payloads)
+    }
+
+    fn claim(&mut self, timeout: Duration, f: &mut dyn FnMut(&[u8])) -> Result<Option<Ticket>> {
+        let delivery = self.claim_timeout(LEASE, timeout)?;
+        Ok(delivery.map(|d| {
+            f(&d);
+            Ticket::Pmqueue(d)
+        }))
+    }
+
+    fn ack(&mut self, ticket: Ticket) -> Result<()> {
+        let Ticket::Pmqueue(delivery) = ticket else { return Err("not my ticket".into()) };
+        Ok(delivery.ack()?)
+    }
+
+    fn read_all(&mut self, f: &mut dyn FnMut(&[u8])) -> Result<()> {
+        Handle::read_all(self, f)
+    }
+
+    fn sync(&mut self) -> Result<()> {
+        Handle::sync(self)
+    }
+}
+
 // ---- SQLite ----
 
 struct Sqlite {
@@ -162,12 +228,36 @@ const POP: &str =
 const FRONT: &str = "SELECT id, kind, ts, payload FROM q ORDER BY id LIMIT ?1";
 const REMOVE_TO: &str = "DELETE FROM q WHERE id <= ?1";
 
+fn connect(path: &Path, synced: bool) -> Result<Connection> {
+    let db = Connection::open_with_flags(path, OpenFlags::default())?;
+    db.busy_timeout(Duration::from_secs(60))?;
+    db.pragma_update(None, "journal_mode", "wal")?;
+    db.pragma_update(None, "synchronous", if synced { "full" } else { "off" })?;
+    Ok(db)
+}
+
+/// Moves everything from the log to the database, and syncs that.
+fn checkpoint(db: &Connection) -> Result<()> {
+    db.pragma_update(None, "synchronous", "full")?;
+    let busy: i64 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+    if busy != 0 { Err("checkpoint did not finish".into()) } else { Ok(()) }
+}
+
+fn insert_all(db: &mut Connection, insert: &str, payloads: &[Vec<u8>]) -> Result<()> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    {
+        let mut insert = tx.prepare_cached(insert)?;
+        let now = now_ms();
+        for payload in payloads {
+            insert.execute(params![1, now, payload])?;
+        }
+    }
+    Ok(tx.commit()?)
+}
+
 impl Sqlite {
     fn open(path: &Path, synced: bool) -> Result<Self> {
-        let db = Connection::open_with_flags(path, OpenFlags::default())?;
-        db.busy_timeout(Duration::from_secs(60))?;
-        db.pragma_update(None, "journal_mode", "wal")?;
-        db.pragma_update(None, "synchronous", if synced { "full" } else { "off" })?;
+        let db = connect(path, synced)?;
         db.execute(
             "CREATE TABLE IF NOT EXISTS q (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -199,15 +289,7 @@ impl Handle for Sqlite {
     }
 
     fn push_batch(&mut self, payloads: &[Vec<u8>]) -> Result<()> {
-        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        {
-            let mut insert = tx.prepare_cached(INSERT)?;
-            let now = now_ms();
-            for payload in payloads {
-                insert.execute(params![1, now, payload])?;
-            }
-        }
-        Ok(tx.commit()?)
+        insert_all(&mut self.db, INSERT, payloads)
     }
 
     fn pop(&mut self, f: &mut dyn FnMut(&[u8])) -> Result<usize> {
@@ -256,10 +338,148 @@ impl Handle for Sqlite {
     }
 
     fn sync(&mut self) -> Result<()> {
-        // Move everything from the log to the database, and sync that.
-        self.db.pragma_update(None, "synchronous", "full")?;
-        let busy: i64 = self.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
-        if busy != 0 { Err("checkpoint did not finish".into()) } else { Ok(()) }
+        checkpoint(&self.db)
+    }
+}
+
+/// A table of jobs. `due` is 0 until a job is claimed, then the end of its
+/// lease. Only claimed jobs are in the index, so a push doesn't pay for it.
+struct SqliteJobs {
+    db: Connection,
+    synced: bool,
+    /// Whether the connection syncs its commits right now.
+    syncing: bool,
+    bell: Arc<Bell>,
+}
+
+const JOBS: &str = "
+    CREATE TABLE IF NOT EXISTS jobs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind INTEGER NOT NULL,
+        ts INTEGER NOT NULL,
+        due INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        payload BLOB NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS jobs_due ON jobs (due) WHERE due > 0;";
+const JOBS_INSERT: &str = "INSERT INTO jobs (kind, ts, payload) VALUES (?1, ?2, ?3)";
+/// Jobs whose lease ran out go first, as in pmqueue.
+const JOBS_CLAIM: &str = "
+    UPDATE jobs SET due = ?1 + ?2, attempts = attempts + 1
+    WHERE id = coalesce(
+        (SELECT id FROM jobs WHERE due > 0 AND due <= ?1 ORDER BY due LIMIT 1),
+        (SELECT id FROM jobs WHERE due = 0 ORDER BY id LIMIT 1))
+    RETURNING id, attempts, kind, ts, payload";
+const JOBS_ACK: &str = "DELETE FROM jobs WHERE id = ?1 AND attempts = ?2";
+
+impl SqliteJobs {
+    fn open(path: &Path, synced: bool, bell: Arc<Bell>) -> Result<Self> {
+        let db = connect(path, synced)?;
+        db.execute_batch(JOBS)?;
+        Ok(SqliteJobs { db, synced, syncing: synced, bell })
+    }
+
+    /// With `synchronous=NORMAL` a commit isn't synced, but the next one with
+    /// `FULL` makes it durable too.
+    fn set_syncing(&mut self, on: bool) -> Result<()> {
+        if self.synced && self.syncing != on {
+            self.db.pragma_update(None, "synchronous", if on { "full" } else { "normal" })?;
+            self.syncing = on;
+        }
+        Ok(())
+    }
+
+    fn try_claim(&mut self, f: &mut dyn FnMut(&[u8])) -> Result<Option<Ticket>> {
+        let mut claim = self.db.prepare_cached(JOBS_CLAIM)?;
+        let mut rows = claim.query(params![now_ms(), LEASE.as_millis() as i64])?;
+        let mut ticket = None;
+        while let Some(row) = rows.next()? {
+            let (_kind, _ts): (u32, i64) = (row.get(2)?, row.get(3)?);
+            f(row.get_ref(4)?.as_blob()?);
+            ticket = Some(Ticket::Sqlite { id: row.get(0)?, attempts: row.get(1)? });
+        }
+        Ok(ticket)
+    }
+}
+
+impl Jobs for SqliteJobs {
+    fn push(&mut self, payload: &[u8]) -> Result<()> {
+        self.set_syncing(true)?;
+        self.db.prepare_cached(JOBS_INSERT)?.execute(params![1, now_ms(), payload])?;
+        self.bell.ring();
+        Ok(())
+    }
+
+    fn push_batch(&mut self, payloads: &[Vec<u8>]) -> Result<()> {
+        self.set_syncing(true)?;
+        insert_all(&mut self.db, JOBS_INSERT, payloads)?;
+        self.bell.ring();
+        Ok(())
+    }
+
+    fn claim(&mut self, timeout: Duration, f: &mut dyn FnMut(&[u8])) -> Result<Option<Ticket>> {
+        // Losing a claim only means that the job is done again.
+        self.set_syncing(false)?;
+        let deadline = Instant::now() + timeout;
+        let mut nap = Duration::from_micros(500);
+        loop {
+            let heard = self.bell.rings();
+            if let Some(ticket) = self.try_claim(f)? {
+                return Ok(Some(ticket));
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            self.bell.wait(heard, nap);
+            nap = (nap * 2).min(Duration::from_millis(10));
+        }
+    }
+
+    fn ack(&mut self, ticket: Ticket) -> Result<()> {
+        let Ticket::Sqlite { id, attempts } = ticket else { return Err("not my ticket".into()) };
+        self.set_syncing(true)?;
+        match self.db.prepare_cached(JOBS_ACK)?.execute([id, attempts])? {
+            1 => Ok(()),
+            _ => Err("lost a lease".into()),
+        }
+    }
+
+    fn read_all(&mut self, f: &mut dyn FnMut(&[u8])) -> Result<()> {
+        let mut all = self.db.prepare_cached("SELECT payload FROM jobs ORDER BY id")?;
+        let mut rows = all.query([])?;
+        while let Some(row) = rows.next()? {
+            f(row.get_ref(0)?.as_blob()?);
+        }
+        Ok(())
+    }
+
+    fn sync(&mut self) -> Result<()> {
+        checkpoint(&self.db)
+    }
+}
+
+/// Wakes the threads of this process that wait for a job. Other processes look
+/// again now and then, at the same intervals as pmqueue.
+#[derive(Default)]
+struct Bell {
+    rings: Mutex<u64>,
+    rung: Condvar,
+}
+
+impl Bell {
+    fn ring(&self) {
+        *self.rings.lock().unwrap() += 1;
+        self.rung.notify_all();
+    }
+
+    fn rings(&self) -> u64 {
+        *self.rings.lock().unwrap()
+    }
+
+    /// Waits until it has rung more often than `heard`.
+    fn wait(&self, heard: u64, timeout: Duration) {
+        let rings = self.rings.lock().unwrap();
+        drop(self.rung.wait_timeout_while(rings, timeout, |n| *n == heard).unwrap());
     }
 }
 

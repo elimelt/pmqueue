@@ -215,6 +215,20 @@ fn anything_that_looks_like_bytes_can_be_pushed() {
 }
 
 #[test]
+fn a_message_can_be_used_as_bytes_and_printed() {
+    let temp = Temp::new();
+    let queue = fast().open(temp.path()).unwrap();
+    queue.push(NewMessage::new(b"some bytes").kind(3)).unwrap();
+    let message = queue.pop().unwrap().unwrap();
+    let bytes: &[u8] = message.as_ref();
+    assert_eq!(bytes, b"some bytes");
+    assert_eq!(&message[..4], b"some");
+    // Without the payload, which may be large or secret.
+    let shown = format!("{message:?}");
+    assert!(shown.contains("id: 1, kind: 3, attempts: 1, payload_len: 10"), "{shown}");
+}
+
+#[test]
 fn a_message_knows_when_it_was_pushed() {
     let temp = Temp::new();
     let queue = fast().open(temp.path()).unwrap();

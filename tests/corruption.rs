@@ -231,6 +231,23 @@ fn a_damaged_message_is_reported_until_it_is_skipped() {
     assert!(queue.pop().unwrap().is_none());
 }
 
+/// So that somebody can look at that place in the file.
+#[test]
+fn an_error_says_where_the_damage_is() {
+    let temp = Temp::new();
+    let queue = damaged_queue(&temp, 40, &[]);
+    for i in [2, 20, 39] {
+        let content = std::fs::read(temp.path()).unwrap();
+        let payload = content.windows(260).position(|w| w == numbered(i)).unwrap() as u64;
+        overwrite(&temp.path(), payload, &[0xFF]);
+        while queue.pop().is_ok() {}
+        let Err(Error::Corrupt { offset, .. }) = queue.pop() else { panic!("no error") };
+        // The frame begins with its header and the length and kind of the message.
+        assert_eq!(offset, payload - 48 - 8);
+        assert_eq!(queue.skip_damaged().unwrap(), 1);
+    }
+}
+
 #[test]
 fn a_damaged_message_that_is_due_again_can_be_skipped() {
     let temp = Temp::new();
@@ -538,4 +555,182 @@ fn a_queue_that_was_never_synced_opens_with_a_damaged_first_segment() {
     overwrite(&temp.path(), 4096 + 20, &[0xFF]);
     let (seen, errors) = drain(&fast().open(temp.path()).unwrap());
     assert!(seen > 350 && errors == 1, "{seen} messages and {errors} errors");
+}
+
+/// Pops all messages, with their leases ended by exclusive access.
+fn count_after_reopening(path: &Path) -> (u32, u32) {
+    match Options::new().exclusive(true).open(path) {
+        Ok(queue) => drain(&queue),
+        Err(_) => (0, 1),
+    }
+}
+
+/// The disk loses the sector with the start of the first segment, and there is
+/// no other segment yet, as in any queue that has seen less than 1 MiB.
+#[test]
+fn a_lost_first_segment_header_does_not_empty_the_queue_silently() {
+    let temp = Temp::new();
+    let queue = Queue::open(temp.path()).unwrap();
+    for i in 0..100 {
+        queue.push(&numbered(i)).unwrap();
+    }
+    drop(queue);
+    overwrite(&temp.path(), 4096, &[0; 512]);
+    let (seen, errors) = count_after_reopening(&temp.path());
+    assert!(seen == 100 || errors > 0, "{seen} of 100 messages and no error");
+}
+
+/// The same with the superblock, which takes a file of at most 8 KiB.
+#[test]
+fn a_lost_superblock_does_not_empty_the_queue_silently() {
+    let temp = Temp::new();
+    let queue = Options::new().segment_size(SEGMENT).open(temp.path()).unwrap();
+    for i in 0..5 {
+        queue.push(&numbered(i)).unwrap();
+    }
+    drop(queue);
+    overwrite(&temp.path(), 0, &[0; 512]);
+    let (seen, errors) = count_after_reopening(&temp.path());
+    assert!(seen == 5 || errors > 0, "{seen} of 5 messages and no error");
+}
+
+/// The frame with a claim is damaged, and other consumers have moved on since.
+/// Their frames say that the cursor is past the message, so nothing reads the
+/// damaged frame again, and nobody knows that the message was only on loan.
+#[test]
+fn a_damaged_claim_does_not_lose_the_message_silently() {
+    let temp = Temp::new();
+    let queue = Queue::open(temp.path()).unwrap();
+    queue.push(&numbered(0)).unwrap();
+    let claim = 4096 + 144 + (48 + 8 + numbered(0).len() as u64).next_multiple_of(8);
+    let _ = queue.claim(LONG).unwrap().unwrap().into_parts();
+    for i in 1..4 {
+        queue.push(&numbered(i)).unwrap();
+    }
+    assert_eq!(queue.pop().unwrap().unwrap().payload(), numbered(1));
+    drop(queue);
+    overwrite(&temp.path(), claim + 48, &[0xFF]); // the first byte of its body
+    let (seen, errors) = count_after_reopening(&temp.path());
+    assert!(seen == 3 || errors > 0, "{seen} of 3 messages and no error");
+}
+
+/// The end of the last but one segment is damaged, and so is the first frame of
+/// the last one. Its header and the other frames in it are good, and show that
+/// there was more.
+#[test]
+fn damage_on_both_sides_of_the_newest_segments_start_is_not_silent() {
+    let temp = Temp::new();
+    let queue = Options::new().segment_size(SEGMENT).open(temp.path()).unwrap();
+    for i in 0..100 {
+        queue.push(&numbered(i)).unwrap();
+    }
+    drop(queue);
+    let newest = newest_segment(&temp.path(), SEGMENT as usize);
+    overwrite(&temp.path(), newest - 1024, &[0x55; 1024]);
+    overwrite(&temp.path(), newest + 64 + 48, &[0x55; 8]);
+    let (seen, errors) = count_after_reopening(&temp.path());
+    assert!(errors > 0, "{seen} of 100 messages and no error");
+}
+
+/// `shrink` has moved the end of the log to the start of the file and cut off
+/// the segment before. Now one bit in the first frame of the newest segment is
+/// enough to lose the way there.
+#[test]
+fn a_damaged_segment_start_after_shrinking_loses_no_messages() {
+    let temp = Temp::new();
+    let queue = Options::new().segment_size(SEGMENT).open(temp.path()).unwrap();
+    queue.push_batch((0..40).map(numbered).collect::<Vec<_>>().iter()).unwrap();
+    for i in 40..80 {
+        queue.push(&numbered(i)).unwrap();
+    }
+    let receipts: Vec<_> =
+        queue.claim_batch(80, LONG).unwrap().into_iter().map(|d| d.into_parts().1).collect();
+    // One message in the middle stays.
+    let done: Vec<_> = receipts.iter().filter(|r| **r != receipts[50]).copied().collect();
+    assert_eq!(queue.ack_receipts(&done).unwrap(), 79);
+    queue.shrink().unwrap();
+    for i in 80..85 {
+        queue.push(&numbered(i)).unwrap();
+    }
+    drop(queue);
+    let newest = newest_segment_by_number(&temp.path(), SEGMENT as usize);
+    overwrite(&temp.path(), newest + 64 + 48, &[0x55]);
+    let queue = Options::new().exclusive(true).open(temp.path()).unwrap();
+    let mut got = Vec::new();
+    while !queue.is_empty().unwrap() {
+        match queue.pop() {
+            Ok(message) => got.push(message.unwrap().to_vec()),
+            Err(_) => drop(queue.skip_damaged().unwrap()),
+        }
+    }
+    let kept = (80..85).filter(|i| got.contains(&numbered(*i))).count();
+    assert_eq!(kept, 5, "good messages that were synced");
+}
+
+/// Start of the segment with the highest number, wherever it is.
+fn newest_segment_by_number(path: &Path, segment: usize) -> u64 {
+    let content = std::fs::read(path).unwrap();
+    let starts = (4096..content.len()).step_by(segment);
+    let segments = starts.filter(|at| &content[at + 4..at + 8] == b"SEGM");
+    segments
+        .max_by_key(|at| u64::from_le_bytes(content[at + 16..at + 24].try_into().unwrap()))
+        .unwrap() as u64
+}
+
+/// Length of a frame with `n` numbered messages.
+fn push_len(n: u64) -> u64 {
+    (48 + n * (8 + numbered(0).len() as u64)).next_multiple_of(8)
+}
+
+/// Length of a frame that hands out `n` messages, all of them for the first time.
+fn claim_len(n: u64) -> u64 {
+    (48 + 5 + 40 * n + 5 + 29u64).next_multiple_of(8)
+}
+
+/// Two claims are damaged, and one lies between messages that the other handed
+/// out.
+#[test]
+fn a_damaged_claim_among_messages_of_another_does_not_hide_the_rest() {
+    let temp = Temp::new();
+    let queue = Queue::open(temp.path()).unwrap();
+    queue.push_batch((0..4).map(numbered).collect::<Vec<_>>().iter()).unwrap();
+    let _ = queue.claim(LONG).unwrap().unwrap().into_parts();
+    queue.push(&numbered(4)).unwrap();
+    for job in queue.claim_batch(4, LONG).unwrap() {
+        let _ = job.into_parts();
+    }
+    queue.push(&numbered(5)).unwrap();
+    assert_eq!(queue.pop().unwrap().unwrap().payload(), numbered(5));
+    drop(queue);
+    let first = 4096 + 144 + push_len(4);
+    let second = first + claim_len(1) + push_len(1);
+    for claim in [first, second] {
+        overwrite(&temp.path(), claim + 48, &[0xFF]); // the first byte of its body
+    }
+    let (seen, errors) = count_after_reopening(&temp.path());
+    assert!(seen == 5 || errors > 0, "{seen} of 5 messages and no error");
+}
+
+/// The damage is to the second segment that has to be read, not to the first.
+#[test]
+fn a_damaged_claim_after_a_damaged_snapshot_loses_no_messages() {
+    let temp = Temp::new();
+    let queue = Options::new().segment_size(4096).open(temp.path()).unwrap();
+    let mut n = 0;
+    while newest_segment(&temp.path(), 4096) == 4096 {
+        queue.push(&numbered(n)).unwrap();
+        n += 1;
+    }
+    let newest = newest_segment(&temp.path(), 4096);
+    for job in queue.claim_batch(3, LONG).unwrap() {
+        let _ = job.into_parts();
+    }
+    assert_eq!(queue.pop().unwrap().unwrap().payload(), numbered(3));
+    // This one says that all of the above is on disk.
+    queue.push(&numbered(n)).unwrap();
+    drop(queue);
+    overwrite(&temp.path(), newest + 64 + 48, &[0xFF]);
+    overwrite(&temp.path(), newest + 144 + push_len(1) + 48, &[0xFF]);
+    let (seen, _) = count_after_reopening(&temp.path());
+    assert_eq!(seen, n, "messages, none of which was damaged");
 }

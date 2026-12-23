@@ -114,9 +114,13 @@ A sequence of operations, applied in order before the frame's messages are added
 | 2 | LEASE | count (4), then for each: id (8), segment (8), offset of the frame (8), offset in its message section (4), attempts (4), deadline (8) |
 | 3 | ACK | count (4), then an id (8) for each |
 | 4 | NEXT | sequence number (8), slot (4), number of slots (4) of the segment that follows |
+| 5 | TAKEN | count (4) |
 
 - CURSOR says where the next message is that has not been delivered yet. A pop is
-  a CURSOR alone.
+  a CURSOR and a TAKEN.
+- TAKEN says how many messages the CURSOR in the same frame moves past. A reader
+  that counts a different number has not seen what the writer saw, so there is
+  damage between them. Files written before December 2026 don't have it.
 - LEASE creates or replaces the leases of messages that were delivered and not
   acknowledged. The deadline is in milliseconds since 1970.
 - ACK removes leases, and with them the messages.

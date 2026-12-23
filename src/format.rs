@@ -32,11 +32,13 @@ const OP_CURSOR: u8 = 1;
 const OP_LEASE: u8 = 2;
 const OP_ACK: u8 = 3;
 const OP_NEXT: u8 = 4;
+const OP_TAKEN: u8 = 5;
 
 pub(crate) const CURSOR_LEN: usize = 29;
 pub(crate) const LEASE_HEAD_LEN: usize = 5;
 pub(crate) const LEASE_ENTRY_LEN: usize = 40;
 const NEXT_LEN: usize = 17;
+const TAKEN_LEN: usize = 5;
 
 fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
@@ -288,6 +290,8 @@ pub(crate) enum Op {
     Lease(u64, Lease),
     Ack(u64),
     Next(Next),
+    /// How many messages the CURSOR in the same frame moves past.
+    Taken(u32),
 }
 
 pub(crate) fn put_cursor(out: &mut Vec<u8>, c: &Cursor) {
@@ -296,6 +300,11 @@ pub(crate) fn put_cursor(out: &mut Vec<u8>, c: &Cursor) {
     out.extend_from_slice(&c.frame.to_le_bytes());
     out.extend_from_slice(&c.rec.to_le_bytes());
     out.extend_from_slice(&c.id.to_le_bytes());
+}
+
+pub(crate) fn put_taken(out: &mut Vec<u8>, count: u32) {
+    out.push(OP_TAKEN);
+    out.extend_from_slice(&count.to_le_bytes());
 }
 
 pub(crate) fn put_leases<'a>(
@@ -338,51 +347,63 @@ pub(crate) fn put_next(out: &mut Vec<u8>, n: &Next) {
 /// Decodes a control section, calling `f` for each op. Returns `None` if it is
 /// malformed.
 pub(crate) fn read_ops(mut b: &[u8], mut f: impl FnMut(Op)) -> Option<()> {
-    fn take<'a>(b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
-        let (head, tail) = b.split_at_checked(n)?;
-        *b = tail;
-        Some(head)
-    }
-    while let Some((&tag, rest)) = b.split_first() {
-        b = rest;
-        match tag {
-            OP_CURSOR => {
-                let r = take(&mut b, CURSOR_LEN - 1)?;
-                f(Op::Cursor(Cursor {
-                    seg: u64_at(r, 0),
-                    frame: u64_at(r, 8),
-                    rec: u32_at(r, 16),
-                    id: u64_at(r, 20),
-                }));
-            }
-            OP_LEASE => {
-                let n = u32_at(take(&mut b, 4)?, 0) as usize;
-                let entries = take(&mut b, n.checked_mul(LEASE_ENTRY_LEN)?)?;
-                for r in entries.as_chunks::<LEASE_ENTRY_LEN>().0 {
-                    let lease = Lease {
-                        seg: u64_at(r, 8),
-                        frame: u64_at(r, 16),
-                        rec: u32_at(r, 24),
-                        attempts: u32_at(r, 28),
-                        deadline_ms: u64_at(r, 32),
-                    };
-                    f(Op::Lease(u64_at(r, 0), lease));
-                }
-            }
-            OP_ACK => {
-                let n = u32_at(take(&mut b, 4)?, 0) as usize;
-                for r in take(&mut b, n.checked_mul(8)?)?.as_chunks::<8>().0 {
-                    f(Op::Ack(u64::from_le_bytes(*r)));
-                }
-            }
-            OP_NEXT => {
-                let r = take(&mut b, NEXT_LEN - 1)?;
-                f(Op::Next(Next { seq: u64_at(r, 0), slot: u32_at(r, 8), slots: u32_at(r, 12) }));
-            }
-            _ => return None,
-        }
+    while !b.is_empty() {
+        b = read_op(b, &mut f)?;
     }
     Some(())
+}
+
+/// Decodes what one tag stands for, which can be several ops. Returns the rest.
+pub(crate) fn read_op<'a>(b: &'a [u8], f: &mut impl FnMut(Op)) -> Option<&'a [u8]> {
+    let (&tag, b) = b.split_first()?;
+    let rest = match tag {
+        OP_CURSOR => {
+            let (r, rest) = b.split_at_checked(CURSOR_LEN - 1)?;
+            f(Op::Cursor(Cursor {
+                seg: u64_at(r, 0),
+                frame: u64_at(r, 8),
+                rec: u32_at(r, 16),
+                id: u64_at(r, 20),
+            }));
+            rest
+        }
+        OP_LEASE => {
+            let (n, b) = b.split_at_checked(4)?;
+            let len = (u32_at(n, 0) as usize).checked_mul(LEASE_ENTRY_LEN)?;
+            let (entries, rest) = b.split_at_checked(len)?;
+            for r in entries.as_chunks::<LEASE_ENTRY_LEN>().0 {
+                let lease = Lease {
+                    seg: u64_at(r, 8),
+                    frame: u64_at(r, 16),
+                    rec: u32_at(r, 24),
+                    attempts: u32_at(r, 28),
+                    deadline_ms: u64_at(r, 32),
+                };
+                f(Op::Lease(u64_at(r, 0), lease));
+            }
+            rest
+        }
+        OP_ACK => {
+            let (n, b) = b.split_at_checked(4)?;
+            let (ids, rest) = b.split_at_checked((u32_at(n, 0) as usize).checked_mul(8)?)?;
+            for id in ids.as_chunks::<8>().0 {
+                f(Op::Ack(u64::from_le_bytes(*id)));
+            }
+            rest
+        }
+        OP_NEXT => {
+            let (r, rest) = b.split_at_checked(NEXT_LEN - 1)?;
+            f(Op::Next(Next { seq: u64_at(r, 0), slot: u32_at(r, 8), slots: u32_at(r, 12) }));
+            rest
+        }
+        OP_TAKEN => {
+            let (r, rest) = b.split_at_checked(TAKEN_LEN - 1)?;
+            f(Op::Taken(u32_at(r, 0)));
+            rest
+        }
+        _ => return None,
+    };
+    Some(rest)
 }
 
 /// Appends one record. `time_ms` is given exactly when the frame has `FLAG_TIMES`.

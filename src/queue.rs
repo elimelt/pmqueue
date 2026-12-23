@@ -2,16 +2,18 @@ use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::ops::{Deref, Range};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, TryLockError};
 use std::time::{Duration, Instant};
 
-use crate::engine::{Batch, Config, Engine, Gate, Pos, Receipt, Stats};
+use crate::commit::{Call, Crews, Done, Gate, Outcome, Output, Part, Ticket, Work};
+use crate::engine::{Batch, Config, Engine, Receipt, Stats};
 use crate::env;
 use crate::error::{Error, Result};
 use crate::format::valid_segment_size;
 use crate::message::{Message, NewMessage};
 use crate::storage::Storage;
+use crate::sync::{AtomicUsize, Condvar, Mutex, MutexGuard, Ordering, thread};
 
 /// What a successful call promises about a crash.
 ///
@@ -147,16 +149,27 @@ impl Options {
 /// The queue over any storage; [`Queue`] is this over a file.
 pub(crate) struct Core<S> {
     engine: Mutex<Engine<S>>,
+    /// Work of threads that found somebody else at the engine. Whoever lets go
+    /// of the engine looks here afterwards, and whoever adds something tries the
+    /// engine again afterwards, so nothing is forgotten here.
+    line: Mutex<Vec<Arc<Ticket>>>,
+    crews: Crews,
     io: Arc<S>,
     gate: Arc<Gate>,
     uuid: u64,
     shared: bool,
     busy_timeout: Duration,
+    /// Goes up when consumers that found nothing should look again.
+    news: Mutex<u32>,
     arrivals: Condvar,
-    /// Threads waiting on `arrivals`. Changed only with the engine locked, so
-    /// whoever has just had that lock sees every waiter it has to wake.
+    /// Threads waiting on `arrivals`. They add themselves before they look, and
+    /// whoever has news checks after using the engine, so it sees every one that
+    /// has missed them.
     waiting: AtomicUsize,
 }
+
+/// How often a thread does the work of others before it lets one of them do it.
+const ROUNDS: u32 = 4;
 
 /// Holds the file lock.
 struct Locked<'a, S: Storage>(&'a S);
@@ -166,19 +179,26 @@ impl<'a, S: Storage> Locked<'a, S> {
         if io.try_lock()? {
             return Ok(Locked(io));
         }
-        // Holders are done within microseconds unless they have to sync, so
-        // start with short waits. There is no portable lock with a timeout.
+        // Holders are done within microseconds unless they have to sync, and the
+        // shortest sleep is much longer. There is no portable lock with a timeout.
         let start = Instant::now();
-        let mut nap = Duration::from_micros(5);
+        let mut nap = Duration::from_micros(50);
         loop {
-            std::thread::sleep(nap);
+            if start.elapsed() < Duration::from_micros(50) {
+                thread::yield_now();
+            } else {
+                #[cfg(not(all(test, loom)))]
+                thread::sleep(nap);
+                #[cfg(all(test, loom))]
+                thread::yield_now();
+                nap = (nap * 2).min(Duration::from_millis(1));
+            }
             if io.try_lock()? {
                 return Ok(Locked(io));
             }
             if start.elapsed() >= timeout {
                 return Err(Error::Busy);
             }
-            nap = (nap * 2).min(Duration::from_millis(1));
         }
     }
 }
@@ -187,6 +207,25 @@ impl<S: Storage> Drop for Locked<'_, S> {
     fn drop(&mut self) {
         // Closing the file unlocks it too, so there is nothing to handle.
         let _ = self.0.unlock();
+    }
+}
+
+/// Tickets that are being served. If that ends in a panic, their threads must not
+/// wait for ever, and neither must those who are still in line.
+struct Serving<'a, S> {
+    core: &'a Core<S>,
+    group: Vec<Arc<Ticket>>,
+    done: bool,
+}
+
+impl<S> Drop for Serving<'_, S> {
+    fn drop(&mut self) {
+        if !self.done {
+            let mut line = self.core.line.lock().unwrap_or_else(|e| e.into_inner());
+            for ticket in self.group.drain(..).chain(line.drain(..)) {
+                ticket.done(Err(Error::Poisoned));
+            }
+        }
     }
 }
 
@@ -217,21 +256,33 @@ impl<S: Storage> Core<S> {
         } else {
             drop(lock);
         }
-        let core = Core {
+        Ok(Core {
             uuid: engine.uuid(),
             engine: Mutex::new(engine),
+            line: Mutex::new(Vec::new()),
+            crews: Crews::default(),
             io,
             gate,
             shared: !options.exclusive,
             busy_timeout: options.busy_timeout,
+            news: Mutex::new(0),
             arrivals: Condvar::new(),
             waiting: AtomicUsize::new(0),
-        };
-        Ok(core)
+        })
     }
 
-    fn lock(&self) -> Result<MutexGuard<'_, Engine<S>>> {
-        self.engine.lock().map_err(|_| Error::Poisoned)
+    /// The engine, if nobody else is using it.
+    fn try_engine(&self) -> Result<Option<MutexGuard<'_, Engine<S>>>> {
+        match self.engine.try_lock() {
+            Ok(engine) => Ok(Some(engine)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Poisoned(_)) => Err(Error::Poisoned),
+        }
+    }
+
+    fn line(&self) -> MutexGuard<'_, Vec<Arc<Ticket>>> {
+        // Nothing panics while holding this lock.
+        self.line.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Runs `f` on state that is up to date and that nobody else can change.
@@ -248,29 +299,172 @@ impl<S: Storage> Core<S> {
     }
 
     pub fn with<R>(&self, f: impl FnOnce(&mut Engine<S>) -> Result<R>) -> Result<R> {
-        self.run(&mut *self.lock()?, f)
+        let mut engine = self.engine.lock().map_err(|_| Error::Poisoned)?;
+        let result = self.run(&mut engine, f);
+        drop(engine);
+        self.leave();
+        result
+    }
+
+    /// Does the work of those who came while this thread had the engine.
+    fn leave(&self) {
+        if let Some(engine) = self.next_engine(0) {
+            self.serve(engine);
+        }
+    }
+
+    /// The engine, if somebody is in line and nobody else sees to it.
+    fn next_engine(&self, rounds: u32) -> Option<MutexGuard<'_, Engine<S>>> {
+        let line = self.line();
+        let first = line.first()?;
+        if rounds >= ROUNDS {
+            first.call(Call::Serve);
+            return None;
+        }
+        drop(line);
+        self.try_engine().ok().flatten()
+    }
+
+    /// Does what is in line.
+    fn serve(&self, engine: MutexGuard<'_, Engine<S>>) {
+        let mut serving = Serving { core: self, group: Vec::new(), done: false };
+        // From here on, so that it is let go before `serving`.
+        let mut engine = engine;
+        for rounds in 1.. {
+            serving.group = std::mem::take(&mut *self.line());
+            let mut works: Vec<_> =
+                serving.group.iter().map(|t| t.start().expect("in line once")).collect();
+            let sync = serving.group.iter().any(|t| t.sync);
+            let results = self.do_all(&mut engine, &mut works, sync);
+            drop(engine);
+            let news = results.iter().any(|r| matches!(r, Ok((_, Some(_)))));
+            for (ticket, result) in serving.group.drain(..).zip(results) {
+                ticket.done(result);
+            }
+            if news {
+                self.wake();
+            }
+            match self.next_engine(rounds) {
+                Some(next) => engine = next,
+                None => break,
+            }
+        }
+        serving.done = true;
+    }
+
+    /// Does the work of several threads under one lock and with as few writes as
+    /// possible.
+    fn do_all(&self, engine: &mut Engine<S>, works: &mut [Work<'_>], sync: bool) -> Vec<Done> {
+        let mut results: Vec<Done> = Vec::with_capacity(works.len());
+        let ran = self.run(engine, |engine| {
+            engine.hold(works.len() > 1)?;
+            for work in &mut *works {
+                if engine.is_suspect() {
+                    break;
+                }
+                results.push(act(engine, work, sync));
+            }
+            let flushed = engine.hold(false);
+            if flushed.is_err() || engine.is_suspect() {
+                // What was only held is lost, whatever the engine said of it.
+                let written = engine.written();
+                for result in &mut results {
+                    if matches!(result, Ok((_, Some(pos))) if *pos > written) {
+                        *result = Err(flushed.as_ref().map_or_else(Error::again, |()| Error::Busy));
+                    }
+                }
+                // The others one by one.
+                for work in &mut works[results.len()..] {
+                    results.push(engine.catch_up(false).and_then(|()| act(engine, work, sync)));
+                }
+            }
+            Ok(())
+        });
+        if let Err(e) = ran {
+            results.extend(works[results.len()..].iter().map(|_| Err(e.again())));
+        }
+        results
+    }
+
+    /// Does the work, which then has to be synced.
+    fn do_part(&self, part: &mut Part, works: &mut [Work<'_>]) {
+        let Ok(mut engine) = self.engine.lock() else {
+            part.results.extend(works.iter().map(|_| Err(Error::Poisoned)));
+            return;
+        };
+        let results = self.do_all(&mut engine, works, true);
+        let rewinds = self.gate.rewinds();
+        drop(engine);
+        let last = results.iter().filter_map(|r| r.as_ref().ok()?.1).max();
+        if let Some(last) = last {
+            let (pos, before) = part.last.unwrap_or((last, rewinds));
+            part.last = Some((pos.max(last), before));
+            self.wake();
+        }
+        part.results.extend(results);
+        self.leave();
+    }
+
+    /// Does the work, or has another thread do it. With `sync` it is on disk
+    /// afterwards.
+    fn submit(&self, work: Work<'_>, sync: bool) -> Result<Outcome> {
+        if !sync {
+            let (output, _) = self.write(work, false)?;
+            return Ok((output, Ok(())));
+        }
+        self.crews.submit(
+            work,
+            &self.gate,
+            &*self.io,
+            |part, works| self.do_part(part, works),
+            |work| {
+                let rewinds = self.gate.rewinds();
+                let result = self.write(work, true);
+                let pos = result.as_ref().ok().and_then(|(_, pos)| *pos);
+                Part { results: vec![result], last: pos.map(|pos| (pos, rewinds)) }
+            },
+        )
+    }
+
+    /// The same without the sync, but it says if there is going to be one.
+    fn write(&self, mut work: Work<'_>, sync: bool) -> Done {
+        let Some(mut engine) = self.try_engine()? else {
+            return self.stand_in_line(work.into_owned(), sync);
+        };
+        let result = self.run(&mut engine, |e| act(e, &mut work, sync));
+        drop(engine);
+        if matches!(result, Ok((_, Some(_)))) {
+            self.wake();
+        }
+        self.leave();
+        result
+    }
+
+    fn stand_in_line(&self, work: Work<'static>, sync: bool) -> Done {
+        let ticket = Ticket::new(work, sync);
+        self.line().push(ticket.clone());
+        let mut call = Call::Serve;
+        while call != Call::Done {
+            if let Some(engine) = self.try_engine()? {
+                self.serve(engine);
+            }
+            call = ticket.wait();
+        }
+        ticket.result()
     }
 
     /// Makes waiting consumers look again. Without any, this saves the system
     /// call that a condition variable makes whether or not somebody waits.
     fn wake(&self) {
         if self.waiting.load(Ordering::Relaxed) > 0 {
+            *self.news.lock().unwrap_or_else(|e| e.into_inner()) += 1;
             self.arrivals.notify_all();
         }
     }
 
-    fn settle(&self, pos: Pos, level: Durability) -> Result<()> {
-        match level {
-            Durability::Os => Ok(()),
-            Durability::Full => self.gate.sync_to(pos, &*self.io, || Ok(self.lock()?.tail())),
-        }
-    }
-
     pub fn push(&self, m: NewMessage<'_>, level: Durability) -> Result<u64> {
-        let (id, pos) = self.with(|e| e.push(m.kind, m.payload, level == Durability::Full))?;
-        self.wake();
-        self.settle(pos, level)?;
-        Ok(id)
+        let batch = Batch::encode([(m.kind, 0, m.payload)].into_iter(), false)?;
+        Ok(self.push_batch(batch, level)?.start)
     }
 
     pub fn push_batch(&self, batch: Batch, level: Durability) -> Result<Range<u64>> {
@@ -279,10 +473,9 @@ impl<S: Storage> Core<S> {
             let next = self.with(|e| Ok(e.next_id()))?;
             return Ok(next..next);
         }
-        let (id, pos) = self.with(|e| e.push_batch(batch, level == Durability::Full))?;
-        self.wake();
-        self.settle(pos, level)?;
-        Ok(id..id + count)
+        let (output, synced) = self.submit(Work::Push(batch), level == Durability::Full)?;
+        let Output::Pushed(id) = output else { unreachable!("a push") };
+        synced.map(|()| id..id + count)
     }
 
     pub fn take(
@@ -290,17 +483,16 @@ impl<S: Storage> Core<S> {
         max: usize,
         lease_ms: Option<u64>,
         level: Durability,
-        out: impl FnMut(Message),
+        mut out: impl FnMut(Message),
     ) -> Result<()> {
-        let Some(pos) = self.with(|e| e.take(max, lease_ms, level == Durability::Full, out))?
-        else {
-            return Ok(());
-        };
-        if lease_ms.is_some() {
-            // Waiters have to know when the new leases run out.
-            self.wake();
+        let work = Work::Take { max, lease_ms };
+        let (output, synced) = self.submit(work, level == Durability::Full)?;
+        match output {
+            Output::One(message) => message.into_iter().for_each(&mut out),
+            Output::Many(messages) => messages.into_iter().for_each(&mut out),
+            _ => unreachable!("a take"),
         }
-        self.settle(pos, level)
+        synced
     }
 
     /// Like `take` for one message, but waits up to `timeout` for it.
@@ -310,19 +502,35 @@ impl<S: Storage> Core<S> {
         lease_ms: Option<u64>,
         level: Durability,
     ) -> Result<Option<Message>> {
+        let first = self.take_one(lease_ms, level)?;
+        if first.is_some() || timeout.is_zero() {
+            return Ok(first);
+        }
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        let result = self.keep_looking(timeout, lease_ms, level);
+        self.waiting.fetch_sub(1, Ordering::Relaxed);
+        result
+    }
+
+    fn take_one(&self, lease_ms: Option<u64>, level: Durability) -> Result<Option<Message>> {
+        let mut found = None;
+        self.take(1, lease_ms, level, |m| found = Some(m))?;
+        Ok(found)
+    }
+
+    fn keep_looking(
+        &self,
+        timeout: Duration,
+        lease_ms: Option<u64>,
+        level: Durability,
+    ) -> Result<Option<Message>> {
+        let news = || self.news.lock().unwrap_or_else(|e| e.into_inner());
         let deadline = Instant::now().checked_add(timeout);
         let mut poll = Duration::from_micros(500);
-        let mut engine = self.lock()?;
         loop {
-            let mut found = None;
-            let fill = level == Durability::Full;
-            let pos = self.run(&mut engine, |e| e.take(1, lease_ms, fill, |m| found = Some(m)))?;
-            if let Some(pos) = pos {
-                drop(engine);
-                if lease_ms.is_some() {
-                    self.wake();
-                }
-                self.settle(pos, level)?;
+            let seen = *news();
+            let found = self.take_one(lease_ms, level)?;
+            if found.is_some() {
                 return Ok(found);
             }
             let mut nap = Duration::from_secs(3600);
@@ -332,7 +540,9 @@ impl<S: Storage> Core<S> {
                     return Ok(None);
                 }
             }
-            if let Some(due) = engine.next_due() {
+            let due = self.engine.lock().map_err(|_| Error::Poisoned)?.next_due();
+            self.leave();
+            if let Some(due) = due {
                 let left = due.saturating_sub(env::now_ms()).max(1);
                 nap = nap.min(Duration::from_millis(left));
             }
@@ -341,19 +551,18 @@ impl<S: Storage> Core<S> {
                 nap = nap.min(poll);
                 poll = (poll * 2).min(Duration::from_millis(10));
             }
-            self.waiting.fetch_add(1, Ordering::Relaxed);
-            let woken = self.arrivals.wait_timeout(engine, nap);
-            self.waiting.fetch_sub(1, Ordering::Relaxed);
-            engine = woken.map_err(|_| Error::Poisoned)?.0;
+            let now = news();
+            if *now == seen {
+                drop(self.arrivals.wait_timeout(now, nap));
+            }
         }
     }
 
     pub fn ack(&self, receipts: &[Receipt], level: Durability) -> Result<usize> {
-        let (n, pos) = self.with(|e| e.ack(receipts, level == Durability::Full))?;
-        if let Some(pos) = pos {
-            self.settle(pos, level)?;
-        }
-        Ok(n)
+        let work = Work::Ack(receipts.into());
+        let (output, synced) = self.submit(work, level == Durability::Full)?;
+        let Output::Acked(n) = output else { unreachable!("an ack") };
+        synced.map(|()| n)
     }
 
     pub fn set_deadline(&self, receipt: &Receipt, after: Duration) -> Result<()> {
@@ -363,9 +572,32 @@ impl<S: Storage> Core<S> {
     }
 
     pub fn sync(&self) -> Result<()> {
-        // Through `with`, so that it covers what other handles wrote as well.
-        let pos = self.with(|e| Ok(e.tail()))?;
-        self.settle(pos, Durability::Full)
+        self.submit(Work::Nothing, true)?.1
+    }
+}
+
+fn act<S: Storage>(engine: &mut Engine<S>, work: &mut Work<'_>, sync: bool) -> Done {
+    match work {
+        Work::Push(batch) => {
+            let (id, pos) = engine.push(batch, sync)?;
+            Ok((Output::Pushed(id), Some(pos)))
+        }
+        Work::Take { max: 1, lease_ms } => {
+            let mut found = None;
+            let pos = engine.take(1, *lease_ms, sync, |m| found = Some(m))?;
+            Ok((Output::One(found), pos))
+        }
+        Work::Take { max, lease_ms } => {
+            let mut found = Vec::new();
+            let pos = engine.take(*max, *lease_ms, sync, |m| found.push(m))?;
+            Ok((Output::Many(found), pos))
+        }
+        Work::Ack(receipts) => {
+            let (n, pos) = engine.ack(receipts, sync)?;
+            Ok((Output::Acked(n), pos))
+        }
+        // The engine is up to date, so this covers what other handles wrote.
+        Work::Nothing => Ok((Output::Nothing, Some(engine.tail()))),
     }
 }
 
@@ -484,7 +716,7 @@ impl Queue {
     pub fn ack_batch(&self, deliveries: &[Delivery]) -> Result<usize> {
         let receipts: Vec<Receipt> = deliveries.iter().map(Delivery::receipt).collect();
         let acked = self.ack_receipts(&receipts)?;
-        deliveries.iter().for_each(|d| d.settled.store(true, Ordering::Relaxed));
+        deliveries.iter().for_each(|d| d.settled.store(true, Relaxed));
         Ok(acked)
     }
 
@@ -562,12 +794,12 @@ pub struct Delivery {
     queue: Queue,
     message: Message,
     /// Whether the message is dealt with, one way or the other.
-    settled: AtomicBool,
+    settled: std::sync::atomic::AtomicBool,
 }
 
 impl Delivery {
     fn new(queue: &Queue, message: Message) -> Self {
-        Delivery { queue: queue.clone(), message, settled: AtomicBool::new(false) }
+        Delivery { queue: queue.clone(), message, settled: false.into() }
     }
 
     /// Removes the message from the queue.
@@ -577,14 +809,14 @@ impl Delivery {
     /// [`Error::Busy`], this can be tried again.
     pub fn ack(&self) -> Result<()> {
         let acked = self.queue.ack_receipts(&[self.receipt()])?;
-        self.settled.store(true, Ordering::Relaxed);
+        self.settled.store(true, Relaxed);
         if acked == 0 { Err(Error::LeaseLost) } else { Ok(()) }
     }
 
     /// Gives the message back, to be delivered again after `delay`.
     pub fn release(&self, delay: Duration) -> Result<()> {
         self.queue.core.set_deadline(&self.receipt(), delay)?;
-        self.settled.store(true, Ordering::Relaxed);
+        self.settled.store(true, Relaxed);
         Ok(())
     }
 
@@ -601,7 +833,7 @@ impl Delivery {
     /// Splits off the message. It is no longer given back on drop, only when
     /// the lease runs out.
     pub fn into_parts(self) -> (Message, Receipt) {
-        self.settled.store(true, Ordering::Relaxed);
+        self.settled.store(true, Relaxed);
         (self.message.clone(), self.receipt())
     }
 }

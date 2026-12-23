@@ -62,6 +62,28 @@ fn space_is_reused_so_the_file_stays_small() {
     assert!(total as u64 > 3 * size, "{size} bytes for {total} of messages");
 }
 
+/// Each of these needs three slots in a row.
+#[test]
+fn space_of_messages_larger_than_a_segment_is_reused() {
+    let temp = Temp::new();
+    let queue = Options::new().segment_size(4096).open(temp.path()).unwrap();
+    for i in 0..100 {
+        queue.push(&[i; 10_000]).unwrap();
+        assert_eq!(queue.pop().unwrap().unwrap()[0], i);
+    }
+    let size = file_len(&temp.path());
+    assert!(size < 100_000, "{size} bytes after 1 MB of messages");
+}
+
+#[test]
+fn a_file_may_have_exactly_the_maximum_size() {
+    let temp = Temp::new();
+    let max = 3 * 4096;
+    let queue = Options::new().segment_size(4096).max_size(max).open(temp.path()).unwrap();
+    while queue.push(&[0; 200]).is_ok() {}
+    assert_eq!(file_len(&temp.path()), max);
+}
+
 /// Without syncs there is one every 16 MiB, and freed space waits for it.
 #[test]
 fn space_is_reused_without_syncs_too() {
@@ -137,6 +159,28 @@ fn shrink_gives_the_space_of_a_backlog_back() {
 
 /// A message at the end of the file keeps the file long. Once it is gone the
 /// file has to become short, whichever segment it was in.
+/// Only the number is wrong, nothing comes of it.
+#[test]
+fn other_handles_notice_that_the_file_has_become_shorter() {
+    let temp = Temp::new();
+    let a = fast().segment_size(4096).open(temp.path()).unwrap();
+    let b = fast().open(temp.path()).unwrap();
+    for _ in 0..100 {
+        a.push(&[1; 1000]).unwrap();
+    }
+    a.pop_batch(100).unwrap();
+    a.sync().unwrap();
+    // The last segment is at the start of the file now.
+    for _ in 0..5 {
+        a.push(&[1; 1000]).unwrap();
+    }
+    a.pop_batch(4).unwrap();
+    b.stats().unwrap();
+    a.shrink().unwrap();
+    let stats = b.stats().unwrap();
+    assert!(stats.reusable <= stats.file_size, "{stats:?}");
+}
+
 #[test]
 fn shrink_works_right_after_the_last_message_was_popped() {
     let temp = Temp::new();

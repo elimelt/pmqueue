@@ -46,6 +46,29 @@ pub enum Error {
     InvalidOption(&'static str),
 }
 
+impl Error {
+    /// The same error, for somebody else who is affected.
+    pub(crate) fn again(&self) -> Error {
+        match self {
+            Error::Io(e) => Error::Io(match e.raw_os_error() {
+                Some(code) => io::Error::from_raw_os_error(code),
+                None => io::Error::new(e.kind(), e.to_string()),
+            }),
+            Error::SyncFailed => Error::SyncFailed,
+            &Error::Corrupt { what, offset } => Error::Corrupt { what, offset },
+            Error::NotAQueue => Error::NotAQueue,
+            Error::LegacyJavaFile => Error::LegacyJavaFile,
+            &Error::UnsupportedVersion(v) => Error::UnsupportedVersion(v),
+            Error::Busy => Error::Busy,
+            Error::Full => Error::Full,
+            Error::TooLarge => Error::TooLarge,
+            Error::LeaseLost => Error::LeaseLost,
+            Error::Poisoned => Error::Poisoned,
+            &Error::InvalidOption(what) => Error::InvalidOption(what),
+        }
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

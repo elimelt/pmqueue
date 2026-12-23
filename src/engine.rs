@@ -5,12 +5,12 @@
 //! falls behind another process catches up by reading the frames it missed.
 //! `docs/design.md` explains the reasoning, `docs/format.md` the bytes.
 
+use std::cell::Cell;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
+use crate::commit::Gate;
 use crate::env;
 use crate::error::{Error, Result};
 use crate::format::*;
@@ -22,6 +22,8 @@ pub(crate) type Pos = (u64, u64);
 
 /// How much a consumer reads at once when there is a backlog.
 const READ_AHEAD: u64 = 256 << 10;
+/// How much is worth reading for nothing if it saves another read.
+const NEAR: u64 = 4 << 10;
 /// A synced commit that makes the file longer also has to sync the new length,
 /// which takes about as long again. So it writes zeros after itself, at least
 /// this many bytes and room for several commits like it. The next ones then
@@ -33,142 +35,10 @@ const FILL_LIMIT: u64 = 128 << 10;
 const MARK: usize = 8;
 /// Slots are reused only once it is on disk that they are free. When this much
 /// waits for that, it is worth a sync, whatever the durability level.
-const REUSE_BARRIER: u64 = if cfg!(test) { 16 << 10 } else { 16 << 20 };
+const REUSE_BARRIER: u64 = if cfg!(any(test, fuzzing)) { 16 << 10 } else { 16 << 20 };
 /// At most this much log is written without a sync in between. It bounds what
 /// recovery may have to check.
-const GROWTH_BARRIER: u64 = if cfg!(test) { 32 << 10 } else { 256 << 20 };
-
-/// A sync waits for more threads to join it for at most this fraction of the
-/// time that the last one took.
-const PATIENCE: u32 = 2;
-
-/// Tracks how much of the log is on disk and lets threads share syncs.
-#[derive(Default)]
-pub(crate) struct Gate {
-    state: Mutex<GateState>,
-    done: Condvar,
-    failed: AtomicBool,
-    /// Threads inside `sync_to`: all have written what they want synced.
-    committing: AtomicU32,
-    /// How many times `sync_to` was entered, wrapping around.
-    arrived: AtomicU32,
-    /// Held during a sync. The kernel reports a failed write to one sync only,
-    /// so with two at once the wrong one might hear of it.
-    one_sync: Mutex<()>,
-}
-
-#[derive(Default)]
-struct GateState {
-    durable: Pos,
-    /// Goes up when the log turns out to be shorter than was thought.
-    rewinds: u32,
-    syncing: bool,
-    /// Value of `arrived` that the next sync should wait for, for so long.
-    expected: u32,
-    patience: Duration,
-}
-
-impl Gate {
-    fn lock(&self) -> MutexGuard<'_, GateState> {
-        // Nothing panics while holding this lock.
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    pub fn check(&self) -> Result<()> {
-        if self.failed.load(Ordering::Acquire) { Err(Error::SyncFailed) } else { Ok(()) }
-    }
-
-    fn durable(&self) -> Pos {
-        self.lock().durable
-    }
-
-    fn raise(&self, pos: Pos) {
-        let mut g = self.lock();
-        g.durable = g.durable.max(pos);
-    }
-
-    /// Takes back what `raise` said about anything after `pos`.
-    fn rewind(&self, pos: Pos) {
-        let mut g = self.lock();
-        if g.durable > pos {
-            g.durable = pos;
-            g.rewinds += 1;
-        }
-    }
-
-    fn sync_now(&self, io: &impl Storage) -> Result<()> {
-        let _one = self.one_sync.lock().unwrap_or_else(|e| e.into_inner());
-        self.check()?;
-        io.sync().map_err(|_| {
-            self.failed.store(true, Ordering::Release);
-            Error::SyncFailed
-        })
-    }
-
-    /// Returns once everything before `pos` is on disk. One caller at a time
-    /// syncs, up to whatever `tail` says is written by then, and the others
-    /// wait for it; so threads that commit together pay for one sync.
-    pub fn sync_to(
-        &self,
-        pos: Pos,
-        io: &impl Storage,
-        tail: impl FnOnce() -> Result<Pos>,
-    ) -> Result<()> {
-        self.committing.fetch_add(1, Ordering::Relaxed);
-        self.arrived.fetch_add(1, Ordering::Relaxed);
-        let result = self.sync_group(pos, io, tail);
-        self.committing.fetch_sub(1, Ordering::Relaxed);
-        result
-    }
-
-    fn sync_group(
-        &self,
-        pos: Pos,
-        io: &impl Storage,
-        tail: impl FnOnce() -> Result<Pos>,
-    ) -> Result<()> {
-        let mut g = self.lock();
-        loop {
-            if g.durable >= pos {
-                return Ok(());
-            }
-            self.check()?;
-            if !g.syncing {
-                break;
-            }
-            g = self.done.wait(g).unwrap_or_else(|e| e.into_inner());
-        }
-        g.syncing = true;
-        let (expected, patience, rewinds) = (g.expected, g.patience, g.rewinds);
-        drop(g);
-        // The threads that the last sync served are likely to be back with their
-        // next commit in a moment. If this sync doesn't wait for them, the
-        // threads fall into two groups that take turns, and wait twice as long.
-        let start = Instant::now();
-        while (expected.wrapping_sub(self.arrived.load(Ordering::Relaxed)) as i32) > 0
-            && start.elapsed() < patience
-        {
-            std::thread::yield_now();
-        }
-        let group = self.committing.load(Ordering::Relaxed);
-        let start = Instant::now();
-        let result = tail().and_then(|target| self.sync_now(io).map(|()| target));
-        let mut g = self.lock();
-        g.syncing = false;
-        if let Ok(target) = result
-            && g.rewinds == rewinds
-        {
-            g.durable = g.durable.max(target);
-        }
-        // A lone thread is its own next leader and needs no waiting for.
-        let others = if group > 1 { group } else { 0 };
-        g.expected = self.arrived.load(Ordering::Relaxed).wrapping_add(others);
-        g.patience = (start.elapsed() / PATIENCE).min(Duration::from_millis(1));
-        drop(g);
-        self.done.notify_all();
-        result.map(|_| ())
-    }
-}
+const GROWTH_BARRIER: u64 = if cfg!(any(test, fuzzing)) { 32 << 10 } else { 256 << 20 };
 
 #[derive(Debug, Clone, Copy)]
 struct Segment {
@@ -186,6 +56,8 @@ struct Tail {
     off: u64,
     /// Checksum of the last frame, which the next one has to name.
     crc: u32,
+    /// Where that frame is.
+    last: u64,
     key: u32,
     first_id: u64,
     /// How much of the segment its own frames say was on disk.
@@ -209,6 +81,67 @@ struct State {
     /// Slots whose messages are all gone, with the log position that proves it.
     /// They can be overwritten once that position is on disk.
     freed: Vec<(Pos, u32)>,
+    /// Set when recovery has gone past a damaged frame. That frame may have
+    /// handed out messages.
+    lost_track: Option<LostTrack>,
+}
+
+/// What is needed to find the messages that a damaged frame may have handed out.
+#[derive(Default)]
+struct LostTrack {
+    /// Where the cursor was, and the id up to which it can't be told what
+    /// happened. Known from the first later frame that moves the cursor.
+    gaps: Vec<(Cursor, u64)>,
+    /// Whether that frame is still to come.
+    open: bool,
+    /// Messages acknowledged since.
+    acked: BTreeSet<u64>,
+}
+
+impl State {
+    /// Before the first segment.
+    fn empty() -> State {
+        State {
+            tail: Tail {
+                seq: 0,
+                slot: 0,
+                slots: 1,
+                off: 0,
+                crc: 0,
+                last: 0,
+                key: 0,
+                first_id: 1,
+                synced: 0,
+                sealed: None,
+            },
+            next_id: 1,
+            cursor: Cursor { seg: 0, frame: 0, rec: 0, id: 1 },
+            leases: BTreeMap::new(),
+            due: BTreeSet::new(),
+            segments: BTreeMap::new(),
+            slot_count: 0,
+            free: BTreeSet::new(),
+            freed: Vec::new(),
+            lost_track: None,
+        }
+    }
+}
+
+/// Whether there are only zeros where the first commit goes and after it. If a
+/// crash interrupted the creation of the file, anything may be before that.
+fn holds_nothing(io: &impl Storage) -> Result<bool> {
+    let mut at = DATA_START + (SEGMENT_HEADER_LEN + snapshot_len(0)) as u64;
+    let mut buf = vec![0; 64 << 10];
+    loop {
+        let n = io.read_at(&mut buf, at)?;
+        if buf[..n].iter().any(|&b| b != 0) {
+            return Ok(false);
+        }
+        if n < buf.len() {
+            return Ok(true);
+        }
+        at += n as u64;
+    }
 }
 
 /// A piece of a segment held in memory. Messages handed out keep it alive.
@@ -224,10 +157,21 @@ struct Chunk {
 
 impl Chunk {
     fn get(&self, seg: u64, off: u64, len: u64) -> Option<&[u8]> {
-        let hit = self.seg == seg && off >= self.start && off + len <= self.start + self.len;
+        let hit = self.seg == seg
+            && off >= self.start
+            && off.saturating_add(len) <= self.start + self.len;
         let at = off.wrapping_sub(self.start) as usize;
         hit.then(|| &self.buf[at..at + len as usize])
     }
+}
+
+/// Frames that are part of the state already and still have to be written.
+#[derive(Default)]
+struct Held {
+    buf: Vec<u8>,
+    /// Where they go in the file.
+    at: u64,
+    fill: bool,
 }
 
 /// What `commit` has to put in a frame header.
@@ -278,13 +222,28 @@ pub(crate) struct Engine<S> {
     file_len: u64,
     st: State,
     wbuf: Vec<u8>,
+    /// Whether to collect commits in `held` and write them together.
+    hold: bool,
+    held: Held,
+    /// Only here so that `take` doesn't have to allocate them.
+    found: Vec<Message>,
+    leased: Vec<(u64, Lease)>,
+    /// Where the last write ended.
+    written: Pos,
     /// Scratch space for `follow`, and which part of the tail segment it holds.
     scan: Vec<u8>,
     scan_start: u64,
+    /// `scan` goes to the end of the file.
+    scan_ends: bool,
     live: Chunk,
     redo: Chunk,
     /// A write failed, so the file may hold more than this state knows about.
     suspect: bool,
+    /// The state is being rebuilt, so it need not make sense yet.
+    recovering: bool,
+    /// Recovery cut off something that may have been damaged. It may also have
+    /// been what said that earlier parts were on disk.
+    cut: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -309,7 +268,8 @@ impl<S: Storage> Engine<S> {
         let head: [u8; SUPERBLOCK_LEN] = *page.first_chunk().expect("fits");
         // A crash while creating the file can leave zeros where the superblock
         // belongs, in a file of less than two pages. Anything else is not ours.
-        let create = page.iter().all(|&b| b == 0) && io.len()? <= 2 * DATA_START;
+        let create =
+            page.iter().all(|&b| b == 0) && io.len()? <= 2 * DATA_START && holds_nothing(&*io)?;
         let sb = if create {
             Superblock { segment_size: config.segment_size, uuid: env::random() }
         } else {
@@ -328,33 +288,21 @@ impl<S: Storage> Engine<S> {
             segment_size: u64::from(sb.segment_size),
             max_size: config.max_size,
             salt: env::random() as u32,
-            st: State {
-                tail: Tail {
-                    seq: 0,
-                    slot: 0,
-                    slots: 1,
-                    off: 0,
-                    crc: 0,
-                    key: 0,
-                    first_id: 1,
-                    synced: 0,
-                    sealed: None,
-                },
-                next_id: 1,
-                cursor: Cursor { seg: 0, frame: 0, rec: 0, id: 1 },
-                leases: BTreeMap::new(),
-                due: BTreeSet::new(),
-                segments: BTreeMap::new(),
-                slot_count: 0,
-                free: BTreeSet::new(),
-                freed: Vec::new(),
-            },
+            st: State::empty(),
             wbuf: Vec::new(),
+            hold: false,
+            held: Held::default(),
+            found: Vec::new(),
+            leased: Vec::new(),
+            written: (0, 0),
             scan: Vec::new(),
             scan_start: 0,
+            scan_ends: false,
             live: Chunk::default(),
             redo: Chunk::default(),
             suspect: false,
+            recovering: false,
+            cut: false,
         };
         if create {
             engine.create(Some(sb))?;
@@ -380,7 +328,7 @@ impl<S: Storage> Engine<S> {
             len += bytes.len();
         }
         self.barrier()?;
-        if len > 64 << 10 {
+        if len > 64 << 10 || std::mem::take(&mut self.cut) {
             // An empty frame, just to say how much is on disk, so that the next
             // one to open the queue doesn't have to do all of that again.
             self.commit_control(vec![0; FRAME_HEADER_LEN], false)?;
@@ -429,7 +377,7 @@ impl<S: Storage> Engine<S> {
         } else {
             self.st.segments.get(&seg).map_or(0, |s| s.slot)
         };
-        Error::Corrupt { what, offset: self.base(slot) + off }
+        Error::Corrupt { what, offset: self.base(slot).saturating_add(off) }
     }
 
     // ---- state changes, shared by local commits, followers and recovery ----
@@ -437,15 +385,38 @@ impl<S: Storage> Engine<S> {
     fn apply(&mut self, h: &FrameHeader, ctl: &[u8], start: u64) -> Result<()> {
         self.st.tail.off = start + h.frame_len();
         self.st.tail.crc = h.crc;
+        self.st.tail.last = start;
         self.st.tail.synced = self.st.tail.synced.max(h.synced);
         let mut next = None;
+        let mut taken = None;
         let parsed = read_ops(ctl, |op| match op {
-            Op::Cursor(c) => self.set_cursor(c),
+            Op::Cursor(c) => {
+                // Whoever wrote this had the cursor here before.
+                let from = c.id.saturating_sub(taken.unwrap_or(0).into());
+                let open = self.st.lost_track.as_mut().is_some_and(|l| std::mem::take(&mut l.open));
+                if from > self.st.cursor.id && (open || taken.is_some()) {
+                    if self.recovering {
+                        let gap = (self.st.cursor, from);
+                        self.st.lost_track.get_or_insert_default().gaps.push(gap);
+                    } else {
+                        self.suspect = true;
+                    }
+                }
+                self.set_cursor(c);
+            }
             Op::Lease(id, lease) => self.set_lease(id, lease),
-            Op::Ack(id) => self.drop_lease(id),
+            Op::Ack(id) => {
+                if let Some(lost) = &mut self.st.lost_track {
+                    lost.acked.insert(id);
+                }
+                self.drop_lease(id);
+            }
             Op::Next(n) => next = Some(n),
+            Op::Taken(n) => taken = Some(n),
         });
-        if parsed.is_none() || next.is_some() != (h.flags & FLAG_END != 0) {
+        let next_ok =
+            next.is_none_or(|n| n.seq == self.st.tail.seq + 1 && self.can_be(n.slot, n.slots));
+        if parsed.is_none() || next.is_some() != (h.flags & FLAG_END != 0) || !next_ok {
             return Err(self.corrupt("control section", self.st.tail.seq, start));
         }
         if self.st.cursor.id == self.st.next_id {
@@ -454,7 +425,11 @@ impl<S: Storage> Engine<S> {
             let (seg, id) = (self.st.tail.seq, self.st.cursor.id);
             self.set_cursor(Cursor { seg, frame, rec: 0, id });
         }
-        self.st.next_id += u64::from(h.count);
+        let next_id = self.st.next_id.checked_add(h.count.into());
+        let Some(next_id) = next_id.filter(|id| self.st.cursor.id <= *id) else {
+            return Err(self.corrupt("message id", self.st.tail.seq, start));
+        };
+        self.st.next_id = next_id;
         if let Some(n) = next {
             for slot in n.slot..n.slot.saturating_add(n.slots) {
                 self.st.free.remove(&slot);
@@ -467,6 +442,8 @@ impl<S: Storage> Engine<S> {
     }
 
     fn set_cursor(&mut self, c: Cursor) {
+        // The same as in `set_lease`.
+        self.suspect |= c.id < self.st.cursor.id && !self.recovering;
         let moved = c.seg > self.st.cursor.seg;
         self.st.cursor = c;
         if moved {
@@ -488,11 +465,11 @@ impl<S: Storage> Engine<S> {
                 self.st.due.remove(&(old.deadline_ms, id));
             }
             Some(_) => {}
-            None => {
-                if let Some(s) = self.st.segments.get_mut(&lease.seg) {
-                    s.leased += 1;
-                }
-            }
+            None => match self.st.segments.get_mut(&lease.seg) {
+                Some(s) => s.leased += 1,
+                // Somebody found out that a message we took for gone isn't.
+                None => self.suspect |= !self.recovering,
+            },
         }
     }
 
@@ -524,6 +501,7 @@ impl<S: Storage> Engine<S> {
             slots: next.slots,
             off: entry.off,
             crc: entry.crc,
+            last: SEGMENT_HEADER_LEN as u64,
             key: entry.key,
             first_id,
             synced: 0,
@@ -629,21 +607,99 @@ impl<S: Storage> Engine<S> {
         h.crc = h.encode_into(buf, Place { segment: self.st.tail.key, off: start });
         buf.resize(buf.len().next_multiple_of(ALIGN), 0);
 
-        let base = self.base(self.st.tail.slot);
+        let at = self.base(self.st.tail.slot) + start;
+        if self.hold && (buf.len() as u64) < FILL_LIMIT {
+            if self.held.buf.is_empty() {
+                (self.held.at, self.held.fill) = (at, false);
+            }
+            self.held.buf.extend_from_slice(buf);
+            self.held.fill |= fill;
+            if self.held.buf.len() as u64 >= READ_AHEAD || part.flags & FLAG_END != 0 {
+                self.write_frames(None, 0, fill, part.flags)?;
+            }
+        } else {
+            self.flush()?;
+            self.write_frames(Some(buf), at, fill, part.flags)?;
+        }
+        let ctl = FRAME_HEADER_LEN..FRAME_HEADER_LEN + part.ctl_len as usize;
+        let is_next = part.count > 0 && self.st.cursor.id == self.st.next_id;
+        self.apply(&h, &buf[ctl], start)?;
+        if self.held.buf.is_empty() {
+            self.written = self.tail();
+            if is_next && buf.len() as u64 <= FILL_LIMIT {
+                self.keep(buf, start, h);
+            }
+        }
+        Ok(())
+    }
+
+    /// Keeps the frame with the next message to deliver in memory, so that its
+    /// consumer doesn't have to read it. `buf` gets another buffer for it.
+    fn keep(&mut self, buf: &mut Vec<u8>, off: u64, h: FrameHeader) {
+        let len = buf.len() as u64;
+        match Arc::get_mut(&mut self.live.buf) {
+            Some(old) => std::mem::swap(old, buf),
+            None => self.live.buf = Arc::new(std::mem::take(buf)),
+        }
+        (self.live.seg, self.live.start, self.live.len) = (self.st.tail.seq, off, len);
+        self.live.checked = Some((off, h));
+    }
+
+    /// Writes what is held.
+    pub fn flush(&mut self) -> Result<()> {
+        if !self.held.buf.is_empty() {
+            self.write_frames(None, 0, false, 0)?;
+            self.written = self.tail();
+        }
+        Ok(())
+    }
+
+    /// Writes frames that end with one with these flags: `buf` to `at`, or those
+    /// that are held.
+    fn write_frames(
+        &mut self,
+        buf: Option<&mut Vec<u8>>,
+        at: u64,
+        fill: bool,
+        flags: u16,
+    ) -> Result<()> {
+        let mut held = std::mem::take(&mut self.held);
+        let (buf, at, fill) = match buf {
+            Some(buf) => (buf, at, fill),
+            None => (&mut held.buf, held.at, fill || held.fill),
+        };
         let len = buf.len();
-        if part.flags & FLAG_END == 0 {
+        if flags & FLAG_END == 0 {
             buf.resize(len + MARK, 0);
         }
-        let end = base + start + buf.len() as u64;
+        let end = at + buf.len() as u64;
         if end > self.file_len && fill && (len as u64) < FILL_LIMIT {
             self.fill_after(end, 8 * len as u64)?;
         }
-        let written = self.write(buf, base + start);
+        let result = self.write(buf, at);
         buf.truncate(len);
-        written?;
-        self.file_len = self.file_len.max(end);
-        let ctl = FRAME_HEADER_LEN..FRAME_HEADER_LEN + part.ctl_len as usize;
-        self.apply(&h, &buf[ctl], start)
+        if result.is_ok() {
+            self.file_len = self.file_len.max(end);
+        }
+        held.buf.clear();
+        self.held = held;
+        result
+    }
+
+    /// Collects what the following commits write, until `hold(false)`.
+    pub fn hold(&mut self, yes: bool) -> Result<()> {
+        self.hold = yes;
+        if yes { Ok(()) } else { self.flush() }
+    }
+
+    /// Whether the state may not be what the file says.
+    pub fn is_suspect(&self) -> bool {
+        self.suspect
+    }
+
+    /// What is written, but not what is only held.
+    pub fn written(&self) -> Pos {
+        self.written
     }
 
     /// Writes zeros from `at` in the tail segment, if the file ends before that.
@@ -661,6 +717,16 @@ impl<S: Storage> Engine<S> {
         Ok(())
     }
 
+    /// Whether a segment can have these slots. There is no point in one that is
+    /// much larger than the largest commit, or that begins far behind the end of
+    /// the file.
+    fn can_be(&self, slot: u32, slots: u32) -> bool {
+        let end = slot.checked_add(slots);
+        let largest = (1 << 34) / self.segment_size;
+        let far = self.file_len / self.segment_size + (1 << 16);
+        slots > 0 && end.is_some() && u64::from(slots) <= largest && u64::from(slot) <= far
+    }
+
     /// Offset in the tail segment up to which the log is known to be on disk.
     fn synced_here(&self) -> u32 {
         let (seq, off) = self.gate.durable();
@@ -669,12 +735,14 @@ impl<S: Storage> Engine<S> {
 
     /// Writes the start of the segment that the tail's END frame names.
     fn start_segment(&mut self, next: Next) -> Result<()> {
+        self.flush()?;
         let mut image = Vec::new();
         let entry = self.segment_image(&next, &mut image);
         let at = self.base(next.slot);
         self.write(&image, at)?;
         self.file_len = self.file_len.max(at + image.len() as u64);
         self.enter(next, entry);
+        self.written = self.tail();
         Ok(())
     }
 
@@ -691,6 +759,7 @@ impl<S: Storage> Engine<S> {
 
     /// Syncs while holding the engine, so that freed slots become reusable.
     fn barrier(&mut self) -> Result<()> {
+        self.flush()?;
         self.gate.sync_now(&*self.io)?;
         self.gate.raise(self.tail());
         Ok(())
@@ -789,15 +858,29 @@ impl<S: Storage> Engine<S> {
         let Some(&Segment { slot, slots, key, .. }) = self.st.segments.get(&seg) else {
             return Err(self.corrupt("segment link", seg, off));
         };
-        let limit = if seg == self.st.tail.seq { self.st.tail.off } else { self.capacity(slots) };
-        let left = limit.saturating_sub(off);
         let base = self.base(slot);
+        let mut limit = self.capacity(slots);
+        if seg == self.st.tail.seq {
+            limit = self.st.tail.off;
+            if !self.held.buf.is_empty() {
+                // What is held isn't in the file yet.
+                if base + off >= self.held.at {
+                    self.flush()?;
+                } else {
+                    limit = self.held.at - base;
+                }
+            }
+        }
+        let left = limit.saturating_sub(off);
         let chunk = match side {
             Side::Live => &mut self.live,
             Side::Redo => &mut self.redo,
         };
         chunk.checked = None;
         const HEAD: u64 = FRAME_HEADER_LEN as u64;
+        if left < HEAD {
+            return Err(self.corrupt("segment link", seg, off));
+        }
         if chunk.get(seg, off, HEAD).is_none() {
             chunk.fill(&*self.io, base, seg, off, left.min(READ_AHEAD))?;
         }
@@ -891,25 +974,9 @@ impl<S: Storage> Engine<S> {
 
     // ---- operations ----
 
-    pub fn push(&mut self, kind: u32, payload: &[u8], fill: bool) -> Result<(u64, Pos)> {
-        if payload.len() > (u32::MAX - (1 << 20)) as usize {
-            return Err(Error::TooLarge);
-        }
-        let mut buf = std::mem::take(&mut self.wbuf);
-        buf.clear();
-        buf.resize(FRAME_HEADER_LEN, 0);
-        put_record(&mut buf, kind, None, payload);
-        let part = Part { count: 1, time_ms: env::now_ms(), ..Part::default() };
-        let id = self.st.next_id;
-        let pos = self.commit(&mut buf, part, fill);
-        if buf.capacity() <= 4 << 20 {
-            self.wbuf = buf;
-        }
-        Ok((id, pos?))
-    }
-
-    /// Appends messages that were encoded without holding the lock.
-    pub fn push_batch(&mut self, mut batch: Batch, fill: bool) -> Result<(u64, Pos)> {
+    /// Appends messages that were encoded without holding the lock. Returns the
+    /// id of the first one.
+    pub fn push(&mut self, batch: &mut Batch, fill: bool) -> Result<(u64, Pos)> {
         let part = Part {
             flags: if batch.times { FLAG_TIMES } else { 0 },
             count: batch.count,
@@ -936,9 +1003,10 @@ impl<S: Storage> Engine<S> {
         }
         let now = env::now_ms();
         let deadline_ms = lease_ms.map_or(0, |ms| now.saturating_add(ms));
-        let mut messages = Vec::new();
-        let mut leases = Vec::new();
-
+        let mut messages = std::mem::take(&mut self.found);
+        let mut leases = std::mem::take(&mut self.leased);
+        messages.clear();
+        leases.clear();
         let due: Vec<u64> =
             self.st.due.range(..=(now, u64::MAX)).take(max).map(|&(_, id)| id).collect();
         // Damage behind good messages is reported once those are gone.
@@ -950,7 +1018,9 @@ impl<S: Storage> Engine<S> {
                     lease.attempts = message.attempts;
                     lease.deadline_ms = deadline_ms;
                     messages.push(message);
-                    leases.push((id, lease));
+                    if lease_ms.is_some() {
+                        leases.push((id, lease));
+                    }
                 }
                 Err(e) => {
                     damage = Some(e);
@@ -965,7 +1035,9 @@ impl<S: Storage> Engine<S> {
             match self.read_next(&mut next) {
                 Ok(Some((message, lease))) => {
                     cursor = next;
-                    leases.push((message.id, Lease { deadline_ms, ..lease }));
+                    if lease_ms.is_some() {
+                        leases.push((message.id, Lease { deadline_ms, ..lease }));
+                    }
                     messages.push(message);
                 }
                 Ok(None) => break,
@@ -990,12 +1062,24 @@ impl<S: Storage> Engine<S> {
             put_acks(&mut buf, &due[..again]);
         }
         // Last, because moving on releases segments that nothing is leased in.
-        if cursor != self.st.cursor {
-            put_cursor(&mut buf, &cursor);
-        }
+        self.put_move(&mut buf, &cursor);
         let pos = self.commit_control(buf, fill)?;
-        messages.into_iter().for_each(&mut out);
+        messages.drain(..).for_each(&mut out);
+        // Not for ever, in case it was a huge batch.
+        if messages.capacity() <= 1024 {
+            (self.found, self.leased) = (messages, leases);
+        }
         Ok(Some(pos))
+    }
+
+    /// Adds a move of the cursor, unless it is there already.
+    fn put_move(&self, buf: &mut Vec<u8>, to: &Cursor) {
+        if *to != self.st.cursor {
+            if let Ok(count) = u32::try_from(to.id.saturating_sub(self.st.cursor.id)) {
+                put_taken(buf, count);
+            }
+            put_cursor(buf, to);
+        }
     }
 
     fn commit_control(&mut self, mut buf: Vec<u8>, fill: bool) -> Result<Pos> {
@@ -1007,7 +1091,8 @@ impl<S: Storage> Engine<S> {
 
     fn reread(&mut self, id: u64, lease: &Lease) -> Result<Message> {
         let h = self.load(Side::Redo, lease.seg, lease.frame)?;
-        let found = self.message(Side::Redo, lease.frame, &h, lease.rec);
+        let is_in = id >= h.first_id && id - h.first_id < h.count.into();
+        let found = self.message(Side::Redo, lease.frame, &h, lease.rec).filter(|_| is_in);
         let (mut message, _) =
             found.ok_or_else(|| self.corrupt("record", lease.seg, lease.frame))?;
         message.id = id;
@@ -1068,11 +1153,15 @@ impl<S: Storage> Engine<S> {
     }
 
     pub fn stats(&mut self) -> Result<Stats> {
+        let file_size = self.io.len()?;
+        // Another handle may have cut off slots that were free.
+        let slots = self.st.free.iter().chain(self.st.freed.iter().map(|(_, slot)| slot));
+        let reusable = slots.filter(|&&slot| self.base(slot) < file_size).count() as u64;
         Ok(Stats {
             ready: self.st.next_id - self.st.cursor.id,
             in_flight: self.st.leases.len() as u64,
-            file_size: self.io.len()?,
-            reusable: (self.st.free.len() + self.st.freed.len()) as u64 * self.segment_size,
+            file_size,
+            reusable: reusable * self.segment_size,
         })
     }
 
@@ -1126,8 +1215,8 @@ impl<S: Storage> Engine<S> {
         }
         let skipped = cursor.id - self.st.cursor.id;
         let mut buf = vec![0; FRAME_HEADER_LEN];
-        put_cursor(&mut buf, &cursor);
         put_acks(&mut buf, &lost);
+        self.put_move(&mut buf, &cursor);
         self.commit_control(buf, false)?;
         Ok(skipped + lost.len() as u64)
     }
@@ -1139,12 +1228,24 @@ impl<S: Storage> Engine<S> {
                 if at.seg == self.st.tail.seq { self.st.tail.off } else { self.capacity(s.slots) };
             let from = (at.frame + 1).min(end);
             let rest = self.read_segment(s.slot, from, end)?;
-            let mut frames = valid_frames(&rest, from, s.key);
-            if let Some((frame, h)) = frames.find(|(_, h)| h.first_id >= at.id) {
+            let next = self.st.segments.range(at.seg + 1..).next();
+            let link = match next {
+                Some((&seq, s)) if seq == at.seg + 1 => {
+                    self.read_segment_header(s.slot)?.map(|(h, _)| h.link)
+                }
+                _ => None,
+            };
+            let last_id = next.map_or(self.st.next_id, |(_, s)| s.first_id);
+            let frames: Vec<_> = valid_frames(&rest, from, s.key).collect();
+            let found = before_end(&frames, link).iter().find(|(_, h)| {
+                h.first_id >= at.id && h.first_id.saturating_add(h.count.into()) <= last_id
+            });
+            if let Some(&(frame, h)) = found {
                 return Ok(Cursor { seg: at.seg, frame, rec: 0, id: h.first_id });
             }
         }
-        Ok(match self.st.segments.range(at.seg + 1..).next() {
+        let mut later = self.st.segments.range(at.seg + 1..);
+        Ok(match later.find(|(_, s)| s.first_id >= at.id) {
             Some((&seg, s)) => {
                 Cursor { seg, frame: SEGMENT_HEADER_LEN as u64, rec: 0, id: s.first_id }
             }
@@ -1158,7 +1259,7 @@ impl<S: Storage> Engine<S> {
     /// Reads the part of a segment from `from` to `to`, or to the end of the file.
     fn read_segment(&self, slot: u32, from: u64, to: u64) -> Result<Vec<u8>> {
         let at = self.base(slot) + from;
-        let len = (to - from).min(self.io.len()?.saturating_sub(at));
+        let len = to.saturating_sub(from).min(self.io.len()?.saturating_sub(at));
         let mut buf = vec![0; len as usize];
         let n = self.io.read_at(&mut buf, at)?;
         buf.truncate(n);
@@ -1201,12 +1302,18 @@ impl<S: Storage> Engine<S> {
     /// Brings the state up to date with the file before an operation. The
     /// caller holds the file lock. Only a shared queue has other writers.
     pub fn catch_up(&mut self, shared: bool) -> Result<()> {
-        // Until this works out, the state is not to be used.
-        let suspect = std::mem::replace(&mut self.suspect, true);
-        if suspect || (shared && !self.follow(false)?) {
+        // Unless this works out, the state is not to be used.
+        let suspect = std::mem::take(&mut self.suspect);
+        let result = self.bring_up_to_date(suspect, shared);
+        self.suspect |= result.is_err();
+        result
+    }
+
+    fn bring_up_to_date(&mut self, suspect: bool, shared: bool) -> Result<()> {
+        if suspect || (shared && (!self.follow(false)? || self.suspect)) {
             self.recover()?;
+            self.suspect = false;
         }
-        self.suspect = false;
         Ok(())
     }
 
@@ -1217,15 +1324,40 @@ impl<S: Storage> Engine<S> {
             return Ok(true);
         }
         let left = self.capacity(self.st.tail.slots) - off;
-        if need > left {
+        if need > left || (self.scan_ends && off >= self.scan_start) {
             return Ok(false);
         }
-        self.scan.resize(need.max(want.min(left)) as usize, 0);
         let at = self.base(self.st.tail.slot) + off;
+        // Don't take a length from a damaged file at its word.
+        if need > READ_AHEAD && at + need > self.io.len()?.next_multiple_of(ALIGN as u64) {
+            return Ok(false);
+        }
+        let len = need.max(want.min(left)) as usize;
+        self.scan.resize(len, 0);
         let n = self.io.read_at(&mut self.scan, at)?;
         self.scan.truncate(n);
         self.scan_start = off;
+        self.scan_ends = n < len;
         Ok(n as u64 >= need)
+    }
+
+    /// Whether the tail is where this state has it. It isn't if the segment has
+    /// been reused since, or if the last frame was damaged and whoever opened the
+    /// queue after that has cut the log off there. Leaves what is behind the last
+    /// frame in `scan`.
+    fn tail_is_there(&mut self) -> Result<bool> {
+        const HEAD: u64 = FRAME_HEADER_LEN as u64;
+        let (last, off) = (self.st.tail.last, self.st.tail.off);
+        let crc = self.st.tail.crc.to_le_bytes();
+        // One read for both if they are close to each other.
+        if off - last <= NEAR {
+            let left = self.capacity(self.st.tail.slots) - last;
+            self.scan_window(last, (off - last + HEAD).min(left), 0)?;
+            return Ok(self.scan.starts_with(&crc));
+        }
+        let mut found = [0; 4];
+        self.io.read_at(&mut found, self.base(self.st.tail.slot) + last)?;
+        Ok(found == crc)
     }
 
     /// Applies frames past the tail until there are none. Returns `false` if
@@ -1234,17 +1366,26 @@ impl<S: Storage> Engine<S> {
         const HEAD: u64 = FRAME_HEADER_LEN as u64;
         let mut want = if recovering { READ_AHEAD } else { HEAD };
         self.scan.clear();
-        let mut progress = false;
+        (self.scan_start, self.scan_ends) = (self.st.tail.off, false);
+        if !recovering && !self.tail_is_there()? {
+            return Ok(false);
+        }
         loop {
             if let Some(next) = self.st.tail.sealed {
-                let Some(entry) = self.read_entry(next)? else {
+                let Some((entry, agrees)) = self.read_entry(next)? else {
                     // Either nobody has written that segment yet, or it came
                     // and went. Only a full scan can tell.
                     return Ok(recovering);
                 };
                 self.enter(next, entry);
                 self.scan.clear();
-                progress = true;
+                self.scan_ends = false;
+                if !agrees {
+                    if !recovering {
+                        return Ok(false);
+                    }
+                    self.take_stock(next)?;
+                }
             }
             let off = self.st.tail.off;
             let mut frame = None;
@@ -1255,7 +1396,8 @@ impl<S: Storage> Engine<S> {
                 frame = h.filter(|h| h.prev == self.st.tail.crc);
             }
             if let Some(h) = frame {
-                want = READ_AHEAD;
+                // The more there is, the more is likely to follow.
+                want = (want * 4).clamp(NEAR, READ_AHEAD);
                 if !self.scan_window(off, h.frame_len(), want)? {
                     frame = None;
                 } else {
@@ -1273,46 +1415,45 @@ impl<S: Storage> Engine<S> {
                 }
             }
             if frame.is_some() {
-                progress = true;
                 continue;
-            }
-            if recovering {
-                return Ok(true);
             }
             // Whoever wrote the last frame put zeros after it. Anything else is
             // damage, or was left by somebody who died while writing.
             let at = (off - self.scan_start) as usize;
-            if self.scan.iter().skip(at).take(MARK).any(|&b| b != 0) {
-                return Ok(false);
-            }
-            if progress {
-                return Ok(true);
-            }
-            // Nothing new, unless our tail segment itself has been reused.
-            let header = self.read_segment_header(self.st.tail.slot)?;
-            return Ok(header.is_some_and(|(_, key)| key == self.st.tail.key));
+            let clean = self.scan.iter().skip(at).take(MARK).all(|&b| b == 0);
+            return Ok(recovering || clean);
         }
     }
 
     /// Checks the start of segment `next`, which follows the current tail.
-    fn read_entry(&self, next: Next) -> Result<Option<Start>> {
+    /// Also returns whether its snapshot agrees with this state on what has been
+    /// delivered.
+    fn read_entry(&self, next: Next) -> Result<Option<(Start, bool)>> {
         let Some((header, key)) = self.read_segment_header(next.slot)? else {
             return Ok(None);
         };
         if header.seq != next.seq || header.link != self.st.tail.crc || header.slots != next.slots {
             return Ok(None);
         }
-        Ok(self.read_snapshot(&header, key)?.map(|(h, _)| Start {
-            off: SEGMENT_HEADER_LEN as u64 + h.frame_len(),
-            crc: h.crc,
-            key,
-        }))
+        let Some((h, body)) = self.read_snapshot(&header, key)? else { return Ok(None) };
+        let (mut cursor, mut leases) = (0, 0);
+        let _ = read_ops(&body, |op| match op {
+            Op::Cursor(c) => cursor = c.id,
+            Op::Lease(..) => leases += 1,
+            _ => {}
+        });
+        let agrees = cursor == self.st.cursor.id && leases == self.st.leases.len();
+        let off = SEGMENT_HEADER_LEN as u64 + h.frame_len();
+        Ok(Some((Start { off, crc: h.crc, key }, agrees)))
     }
 
     fn read_segment_header(&self, slot: u32) -> Result<Option<(SegmentHeader, u32)>> {
         let mut b = [0; SEGMENT_HEADER_LEN];
         self.io.read_at(&mut b, self.base(slot))?;
-        Ok(SegmentHeader::decode(&b, self.uuid, slot).map(|h| (h, h.key(self.uuid))))
+        let header = SegmentHeader::decode(&b, self.uuid, slot);
+        Ok(header
+            .filter(|h| h.seq < u64::MAX / 2 && self.can_be(h.slot, h.slots))
+            .map(|h| (h, h.key(self.uuid))))
     }
 
     fn read_snapshot(
@@ -1329,6 +1470,11 @@ impl<S: Storage> Engine<S> {
             h.prev == key && h.flags == FLAG_SNAPSHOT && h.count == 0 && h.frame_len() <= room
         });
         let Some(h) = h else { return Ok(None) };
+        if h.frame_len() > READ_AHEAD
+            && at + h.frame_len() > self.io.len()?.next_multiple_of(ALIGN as u64)
+        {
+            return Ok(None);
+        }
         let mut body = vec![0; h.body_len as usize];
         self.io.read_at(&mut body, at + FRAME_HEADER_LEN as u64)?;
         Ok(h.body_ok(&body).then_some((h, body)))
@@ -1346,12 +1492,16 @@ impl<S: Storage> Engine<S> {
         self.st.segments.clear();
         self.st.free.clear();
         self.st.freed.clear();
+        self.st.lost_track = None;
         let parsed = read_ops(&body, |op| match op {
             Op::Cursor(c) => cursor = Some(c),
             Op::Lease(id, lease) => self.set_lease(id, lease),
             _ => {}
         });
         let (Some(cursor), Some(())) = (cursor, parsed) else { return Ok(false) };
+        if cursor.id > snapshot.first_id {
+            return Ok(false);
+        }
         self.st.cursor = cursor;
         self.st.next_id = snapshot.first_id;
         self.st.tail = Tail {
@@ -1360,6 +1510,7 @@ impl<S: Storage> Engine<S> {
             slots: first.slots,
             off: SEGMENT_HEADER_LEN as u64 + snapshot.frame_len(),
             crc: snapshot.crc,
+            last: SEGMENT_HEADER_LEN as u64,
             key,
             first_id: snapshot.first_id,
             synced: 0,
@@ -1367,6 +1518,111 @@ impl<S: Storage> Engine<S> {
         };
         self.follow(true)?;
         Ok(true)
+    }
+
+    /// Takes the consumers' state from the snapshot that starts the tail segment.
+    /// It is right, whatever damage recovery has seen on the way there.
+    fn take_stock(&mut self, tail: Next) -> Result<()> {
+        let Some((header, key)) = self.read_segment_header(tail.slot)? else { return Ok(()) };
+        let Some((_, body)) = self.read_snapshot(&header, key)? else { return Ok(()) };
+        self.st.lost_track = None;
+        self.st.leases.clear();
+        self.st.due.clear();
+        let _ = read_ops(&body, |op| match op {
+            Op::Cursor(c) if c.id <= self.st.next_id => self.set_cursor(c),
+            Op::Lease(id, lease) => self.set_lease(id, lease),
+            _ => {}
+        });
+        Ok(())
+    }
+
+    /// Leases out again what a damaged frame may have handed out, with a lease
+    /// that is over. It could also have been popped or acknowledged, but losing
+    /// a message is worse than delivering it twice.
+    fn bring_back(&mut self, mut lost: LostTrack, found: &Found) -> Result<()> {
+        // Without a later frame that moves the cursor, the last message that a
+        // later frame mentions at all was handed out.
+        let mut cursor = self.st.cursor;
+        let mentioned =
+            self.st.leases.last_key_value().map(|(&id, _)| id).max(lost.acked.last().copied());
+        if let Some(id) = mentioned.filter(|&id| lost.open && id >= cursor.id) {
+            lost.gaps.push((cursor, id + 1));
+        }
+        // Segments behind the cursor may be needed once more.
+        let mut used: BTreeSet<u32> = (0..self.st.slot_count).collect();
+        for (_, slot) in &self.st.freed {
+            used.remove(slot);
+        }
+        let from = lost.gaps.iter().map(|(c, _)| c.seg).min().unwrap_or(cursor.seg);
+        for (&seq, (h, key)) in found.range(from.min(cursor.seg)..cursor.seg) {
+            let mut slots = h.slot..h.slot.saturating_add(h.slots);
+            if self.st.segments.contains_key(&seq) || slots.any(|slot| used.contains(&slot)) {
+                continue;
+            }
+            let (slot, slots, first_id) = (h.slot, h.slots, h.first_id);
+            let segment = Segment { slot, slots, key: *key, first_id, leased: 0 };
+            self.st.segments.insert(seq, segment);
+            self.st.freed.retain(|&(_, s)| s < slot || s - slot >= slots);
+        }
+
+        let mut back = BTreeMap::new();
+        for (mut c, to) in lost.gaps {
+            let moves = to > cursor.id;
+            while c.id < to {
+                let mut next = c;
+                match self.read_next(&mut next) {
+                    Ok(Some((_, lease))) => {
+                        back.insert(c.id, lease);
+                    }
+                    Ok(None) => break,
+                    // Reading them will report the damage.
+                    Err(Error::Corrupt { .. }) => {
+                        next = self.past_damage(next)?;
+                        // No more than fit there, whatever a crafted file says.
+                        let room = self.st.segments.get(&c.seg).map_or(1, |s| s.slots);
+                        let room = self.capacity(room) / RECORD_HEADER_LEN as u64;
+                        let mut end = next.id.min(c.id + room);
+                        if !moves {
+                            end = end.min(to);
+                        }
+                        // No frame starts at an odd offset.
+                        let lease = Lease {
+                            seg: c.seg,
+                            frame: c.frame | 1,
+                            rec: c.rec,
+                            attempts: 1,
+                            deadline_ms: 0,
+                        };
+                        back.extend((c.id..end).map(|id| (id, lease)));
+                    }
+                    Err(e) => return Err(e),
+                }
+                // Damage without messages in it moves the place, but not the id.
+                if (next.seg, next.frame, next.rec) <= (c.seg, c.frame, c.rec) || next.id < c.id {
+                    break;
+                }
+                c = next;
+            }
+            if moves {
+                cursor = c;
+            }
+        }
+        back.retain(|id, _| !self.st.leases.contains_key(id) && !lost.acked.contains(id));
+        if !back.is_empty() || cursor != self.st.cursor {
+            let mut buf = vec![0; FRAME_HEADER_LEN];
+            put_leases(&mut buf, back.iter().map(|(&id, l)| (id, l)));
+            self.put_move(&mut buf, &cursor);
+            self.commit_control(buf, false)?;
+        }
+        let done: Vec<u64> = self
+            .st
+            .segments
+            .range(..self.st.cursor.seg)
+            .filter(|(_, s)| s.leased == 0)
+            .map(|(&seq, _)| seq)
+            .collect();
+        done.into_iter().for_each(|seq| self.release_segment(seq));
+        Ok(())
     }
 
     /// Continues after a bad frame at the tail if there is proof that this is
@@ -1383,10 +1639,26 @@ impl<S: Storage> Engine<S> {
             }
         };
         let rest = self.read_segment(slot, from, self.capacity(slots))?;
-        let mut later = valid_frames(&rest, from, key).peekable();
-        let Some(&(off, first)) = later.peek() else { return Ok(false) };
+        // Older frames can lie behind the damage, from a log that was cut off.
+        let next_id = self.st.next_id;
+        let frames: Vec<_> = valid_frames(&rest, from, key).collect();
+        let link = found.get(&(seq + 1)).map(|(h, _)| h.link);
+        let frames = before_end(&frames, link).iter().copied();
+        let mut later = frames.filter(|(_, h)| h.first_id >= next_id).peekable();
+        let Some(&(off, first)) = later.peek() else {
+            // Nothing is left of the rest of the segment. Go on in the next.
+            let Some((_, &(h, _))) = found.range(seq + 1..).next() else { return Ok(false) };
+            if h.first_id < next_id || !self.on_disk(found, seq)? {
+                return Ok(false);
+            }
+            self.st.tail.sealed = Some(Next { seq: h.seq, slot: h.slot, slots: h.slots });
+            self.st.tail.crc = h.link;
+            self.st.next_id = h.first_id;
+            self.st.lost_track.get_or_insert_default().open = true;
+            return Ok(true);
+        };
         let damage = later.any(|(_, h)| u64::from(h.synced) > at) || self.on_disk(found, seq)?;
-        if !damage || first.first_id < self.st.next_id {
+        if !damage {
             return Ok(false);
         }
         match tail.sealed {
@@ -1402,6 +1674,7 @@ impl<S: Storage> Engine<S> {
             }
         }
         self.st.next_id = first.first_id;
+        self.st.lost_track.get_or_insert_default().open = true;
         Ok(true)
     }
 
@@ -1495,8 +1768,21 @@ impl<S: Storage> Engine<S> {
         Ok(if damage || self.on_disk(found, seq)? { End::Damaged } else { End::Torn })
     }
 
-    /// Rebuilds the state from the file.
+    /// Rebuilds the state from the file, and delivers again what damage may have
+    /// taken from consumers.
     fn recover(&mut self) -> Result<()> {
+        self.recovering = true;
+        let found = self.rebuild();
+        self.recovering = false;
+        let found = found?;
+        match self.st.lost_track.take() {
+            Some(lost) => self.bring_back(lost, &found),
+            None => Ok(()),
+        }
+    }
+
+    /// Rebuilds the state from the file. Returns the segments in it.
+    fn rebuild(&mut self) -> Result<Found> {
         self.file_len = self.io.len()?;
         let data = self.file_len.saturating_sub(DATA_START);
         let slot_count = u32::try_from(data.div_ceil(self.segment_size))
@@ -1510,12 +1796,12 @@ impl<S: Storage> Engine<S> {
         let Some((_, (newest, _))) = found.last_key_value() else {
             // Creation writes the superblock and the first segment together, so
             // a crash can leave the first without the second.
-            let mut start = [0; SEGMENT_HEADER_LEN];
-            self.io.read_at(&mut start, DATA_START)?;
-            if start.iter().any(|&b| b != 0) || slot_count > 1 {
+            if !holds_nothing(&*self.io)? {
                 return Err(Error::Corrupt { what: "segment header", offset: DATA_START });
             }
-            return self.create(None);
+            self.st = State::empty();
+            self.create(None)?;
+            return Ok(found);
         };
 
         // Start from the newest segment that can be trusted. Segments from its
@@ -1579,6 +1865,7 @@ impl<S: Storage> Engine<S> {
                 self.io.write_at(&[0; FRAME_HEADER_LEN], at)?;
             }
             self.gate.sync_now(&*self.io)?;
+            self.cut = true;
         }
 
         // Work out from scratch which slots are in use. If a segment that should
@@ -1622,7 +1909,7 @@ impl<S: Storage> Engine<S> {
             (0..self.st.slot_count).filter(|s| !used.contains(s)).map(|s| (proof, s)).collect();
         self.live = Chunk::default();
         self.redo = Chunk::default();
-        Ok(())
+        Ok(found)
     }
 }
 
@@ -1666,6 +1953,13 @@ fn valid_frames(bytes: &[u8], start: u64, key: u32) -> impl Iterator<Item = (u64
     })
 }
 
+/// Leaves out what lies behind the END frame that the next segment names: it is
+/// from a log that was cut off there.
+fn before_end(frames: &[(u64, FrameHeader)], link: Option<u32>) -> &[(u64, FrameHeader)] {
+    let end = frames.iter().position(|(_, h)| h.flags & FLAG_END != 0 && Some(h.crc) == link);
+    end.map_or(frames, |end| &frames[..=end])
+}
+
 /// Where the log goes on after a segment's header and snapshot.
 struct Start {
     off: u64,
@@ -1677,7 +1971,12 @@ impl Chunk {
     fn fill(&mut self, io: &impl Storage, base: u64, seg: u64, off: u64, len: u64) -> Result<()> {
         self.len = 0;
         self.checked = None;
-        let len = len as usize;
+        let len = if len > READ_AHEAD {
+            // Don't take a length from a damaged file at its word.
+            len.min(io.len()?.saturating_sub(base + off))
+        } else {
+            len
+        } as usize;
         match Arc::get_mut(&mut self.buf) {
             // Reuse the allocation unless a message still points into it, or it
             // once grew for a frame much larger than usual.
@@ -1699,13 +1998,20 @@ pub(crate) struct Batch {
     times: bool,
 }
 
+thread_local! {
+    /// The buffer of this thread's last batch.
+    static SPARE: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
+
 impl Batch {
     /// Encodes messages given as kind, payload and, if `times`, a timestamp.
     pub fn encode<'a>(
         messages: impl Iterator<Item = (u32, u64, &'a [u8])>,
         times: bool,
     ) -> Result<Self> {
-        let mut buf = vec![0; FRAME_HEADER_LEN];
+        let mut buf = SPARE.take();
+        buf.clear();
+        buf.resize(FRAME_HEADER_LEN, 0);
         let mut count = 0u32;
         for (kind, time_ms, payload) in messages {
             if buf.len() + payload.len() > (u32::MAX - (1 << 20)) as usize {
@@ -1720,5 +2026,15 @@ impl Batch {
 
     pub fn count(&self) -> u32 {
         self.count
+    }
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        // Not for ever, in case it was a huge one.
+        if self.buf.capacity() <= 4 << 20 {
+            // Fails while the thread ends.
+            let _ = SPARE.try_with(|spare| spare.set(std::mem::take(&mut self.buf)));
+        }
     }
 }
