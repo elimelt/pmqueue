@@ -47,6 +47,30 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo check --locked --manifest-path benchmarks/Cargo.toml
 
+  # Goes through every order in which a few threads can run (src/loom_tests.rs),
+  # with up to 3 or 4 switches between them that they didn't ask for.
+  thread-orders:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --release --locked --lib loom_tests
+        env:
+          RUSTFLAGS: --cfg loom
+          MORE_PREEMPTIONS: 1
+
+  # Every history of up to 3 operations, with every crash (src/exhaustive_tests.rs).
+  short-histories:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --release --locked --lib exhaustive_tests -- --nocapture
+        env:
+          MORE_OPERATIONS: 1
+
   # Proves the properties in src/proofs.rs for all inputs up to a size.
   proofs:
     runs-on: ubuntu-latest
