@@ -191,6 +191,22 @@ fn a_damaged_block_is_reported_with_its_place() {
 
 /// `legacy::import`: "If this fails, for example with `Error::Corrupt` on a
 /// damaged block, the messages before that point have been copied".
+/// The header says that the queue ends before the last message does. All bytes
+/// of it are there.
+#[test]
+fn a_block_that_goes_past_the_end_of_the_queue_is_damage() {
+    for missing in [1, 8, 16] {
+        let temp = Temp::new();
+        let mut content =
+            JavaFile::new().message(1, TIME, b"in").message(1, TIME, b"out").finish(0);
+        let rear = content.len() as u64 - missing;
+        content[8..16].copy_from_slice(&rear.to_be_bytes());
+        let (result, queue) = import(&temp, &content);
+        assert!(matches!(result, Err(Error::Corrupt { .. })), "{missing}: {result:?}");
+        assert_eq!(drain(&queue), ["in"]);
+    }
+}
+
 #[test]
 fn messages_before_a_damaged_block_are_imported() {
     for file in damaged_files() {
