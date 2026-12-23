@@ -1328,4 +1328,67 @@ mod tests {
         let (got, errors) = drain(&open(&file, false).unwrap());
         assert_eq!((got, errors), (vec![1, 2, 2, 2, 2, 2, 4, 5], 1));
     }
+
+    /// A file with one segment and no messages, whose checksums are all right.
+    /// Its first frame says where the cursor is, and an END names a segment that
+    /// doesn't exist, if given.
+    fn crafted(cursor: Cursor, next: Option<Next>) -> SimFile {
+        let mut content = vec![0; 8192];
+        let uuid = 7;
+        let sb = Superblock { segment_size: 4096, uuid };
+        content[..SUPERBLOCK_LEN].copy_from_slice(&sb.encode());
+        let header =
+            SegmentHeader { seq: 1, slot: 0, slots: 1, check_from: 1, link: 0, first_id: 1 };
+        let segment = &mut content[DATA_START as usize..];
+        segment[..SEGMENT_HEADER_LEN].copy_from_slice(&header.encode(uuid));
+        let key = header.key(uuid);
+        let (mut off, mut prev) = (SEGMENT_HEADER_LEN, key);
+        let mut frames = vec![(FLAG_SNAPSHOT, Vec::new())];
+        put_cursor(&mut frames[0].1, &cursor);
+        if let Some(next) = next {
+            frames.push((FLAG_END, Vec::new()));
+            put_next(&mut frames[1].1, &next);
+        }
+        for (flags, ctl) in frames {
+            let header = FrameHeader {
+                crc: 0,
+                prev,
+                salt: 0,
+                synced: 0,
+                body_len: ctl.len() as u32,
+                ctl_len: ctl.len() as u32,
+                first_id: 1,
+                count: 0,
+                body_crc: crc32fast::hash(&ctl),
+                time_ms: 0,
+                flags,
+            };
+            segment[off + FRAME_HEADER_LEN..][..ctl.len()].copy_from_slice(&ctl);
+            prev = header.encode_into(&mut segment[off..], Place { segment: key, off: off as u64 });
+            off += header.frame_len() as usize;
+        }
+        SimFile::with_content(content)
+    }
+
+    #[test]
+    #[ignore = "known bug: the number of messages overflows"]
+    fn a_crafted_cursor_does_no_harm() {
+        let file = crafted(Cursor { seg: 1, frame: 144, rec: 0, id: 9 }, None);
+        if let Ok(core) = open(&file, false) {
+            assert_eq!(core.with(|e| e.stats()).unwrap().ready, 0);
+        }
+    }
+
+    /// Opening makes a list of all slots up to the one that an END names, so it
+    /// takes memory and time in proportion. Up to 100 GB with a higher number.
+    #[test]
+    #[ignore = "known bug: takes as much memory as a crafted file says"]
+    fn a_crafted_segment_number_does_no_harm() {
+        let next = Next { seq: 2, slot: 100_000, slots: 1 };
+        let file = crafted(Cursor { seg: 1, frame: 144, rec: 0, id: 1 }, Some(next));
+        if let Ok(core) = open(&file, false) {
+            let stats = core.with(|e| e.stats()).unwrap();
+            assert!(stats.reusable <= stats.file_size, "{stats:?}");
+        }
+    }
 }

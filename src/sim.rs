@@ -268,7 +268,6 @@ impl SimFile {
     }
 
     /// A file with this content, all of it on disk.
-    #[cfg(fuzzing)]
     pub(crate) fn with_content(content: Vec<u8>) -> SimFile {
         SimFile::new(Disk { durable: content.clone(), current: content, ..Disk::default() })
     }
