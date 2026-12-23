@@ -36,6 +36,7 @@
 #[cfg(not(unix))]
 compile_error!("pmqueue supports Unix-like systems only, for now");
 
+mod commit;
 mod engine;
 mod error;
 mod format;
@@ -45,6 +46,7 @@ mod message;
 mod proofs;
 mod queue;
 mod storage;
+mod sync;
 
 #[cfg(any(test, fuzzing))]
 mod crash_tests;
