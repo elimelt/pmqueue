@@ -14,7 +14,7 @@ include = ["src/**", "tests/**", "examples/**", "docs/*.md", "README.md", "LICEN
 [dependencies]
 crc32fast = "1.4"
 
-[target.'cfg(loom)'.dependencies]
+[target.'cfg(loom)'.dev-dependencies]
 loom = "0.7"
 
 [dev-dependencies]

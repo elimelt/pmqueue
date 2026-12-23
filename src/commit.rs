@@ -83,7 +83,7 @@ pub(crate) struct Ticket {
 
 /// Going to sleep and being woken takes longer than most work. So a thread in line
 /// first looks this many times whether it is done, for 10 to 100 microseconds.
-const SPINS: u32 = if cfg!(loom) { 0 } else { 2000 };
+const SPINS: u32 = if cfg!(all(test, loom)) { 0 } else { 2000 };
 
 impl Ticket {
     pub fn new(work: Work<'static>) -> Arc<Ticket> {
@@ -279,7 +279,7 @@ impl Crews {
         act(&mut part, &mut [work]);
         if let Some(over) = at_work {
             let start = Instant::now();
-            while fast && !cfg!(loom) && !over.is_set() && start.elapsed() < FAST {
+            while fast && !cfg!(all(test, loom)) && !over.is_set() && start.elapsed() < FAST {
                 std::thread::yield_now();
             }
             over.wait();
@@ -309,7 +309,7 @@ impl Crews {
     }
 
     fn wait_for_others(&self, crew: &Crew) {
-        if cfg!(loom) {
+        if cfg!(all(test, loom)) {
             // Has no clock.
             return;
         }

@@ -187,9 +187,9 @@ impl<'a, S: Storage> Locked<'a, S> {
             if start.elapsed() < Duration::from_micros(50) {
                 thread::yield_now();
             } else {
-                #[cfg(not(loom))]
+                #[cfg(not(all(test, loom)))]
                 thread::sleep(nap);
-                #[cfg(loom)]
+                #[cfg(all(test, loom))]
                 thread::yield_now();
                 nap = (nap * 2).min(Duration::from_millis(1));
             }
