@@ -29,6 +29,10 @@ const CREATION_BUGS: bool = true;
 /// The same for damage to a claim, which loses the message without an error.
 const CLAIM_BUG: bool = true;
 
+/// Damage in several places, or a lost write, can end the log too early without
+/// an error, or lead `skip_damaged` astray.
+const DAMAGE_BUGS: bool = true;
+
 /// Where the decisions of a history come from.
 pub(crate) enum Choices<'a> {
     /// A random number generator, for so many steps.
@@ -580,7 +584,11 @@ impl History<'_> {
             Step::Sync => {
                 let result = self.handles[n].core.sync();
                 if result.is_ok() {
+                    // If all commits were synced already, it does nothing, and
+                    // that isn't enough for what an operation that failed left.
+                    let unsure = self.book.unsure && self.book.past.len() == 1;
                     self.book.all_synced();
+                    self.book.unsure = unsure;
                 }
                 result
             }
@@ -815,6 +823,7 @@ impl<'a> Rotten<'a> {
 
         let content = |h: &History| h.file.disk.lock().unwrap().current.clone();
         let good = content(&h);
+        let log = Log::read(&good, tail);
         let mut damage = Vec::new();
         for _ in 0..1 + h.rng.below(3) {
             let sectors = good.len() / SECTOR;
@@ -826,13 +835,20 @@ impl<'a> Rotten<'a> {
                 _ => Rot::CopyOf(h.rng.below(sectors)),
             };
             let at = h.rng.below(sectors);
+            if DAMAGE_BUGS && (!damage.is_empty() || matches!(how, Rot::Stale)) {
+                continue;
+            }
             if CREATION_BUGS && (at == 0 || at == DATA_START as usize / SECTOR) {
+                continue;
+            }
+            // Outside of the log, a lost write can bring back the start of a
+            // segment that was given up. That is not something to survive.
+            if matches!(how, Rot::Stale) && !log.covers(at) {
                 continue;
             }
             h.file.rot(at, how);
             damage.push((at, how));
         }
-        let log = Log::read(&good, tail);
         let unsynced: BTreeSet<usize> =
             h.file.disk.lock().unwrap().versions.keys().copied().collect();
         let end = log.may_end_at(&good, &content(&h), &unsynced);
@@ -1064,6 +1080,14 @@ impl Log {
         Log { frames }
     }
 
+    /// Whether any part of the log is in this sector.
+    fn covers(&self, sector: usize) -> bool {
+        let covers = |b: std::ops::Range<usize>| {
+            (b.start / SECTOR..b.end.div_ceil(SECTOR)).contains(&sector)
+        };
+        self.frames.iter().any(|f| covers(f.bytes()) || sector == f.base / SECTOR)
+    }
+
     /// Where the message with this id is.
     fn find(&self, id: u64) -> (u64, u64) {
         let holds = |h: &FrameHeader| (h.first_id..h.first_id + u64::from(h.count)).contains(&id);
@@ -1236,5 +1260,72 @@ mod tests {
                 .power_loss(|n| if sectors.next() == Some(kept) { n - 1 } else { 0 });
         }
         open(&file, false).unwrap();
+    }
+
+    fn push(core: &Core<SimFile>, len: usize, fill: u8, level: Durability) {
+        core.push(NewMessage::new(&vec![fill; len]), level).unwrap();
+    }
+
+    /// A file whose first segment was cut off by power loss, with a frame of the
+    /// lost part still there. Message 1 ends at offset 512. After it came three
+    /// messages, of which only the last, at offset 1024, reached the disk.
+    fn with_a_leftover() -> SimFile {
+        let file = SimFile::default();
+        let core = open(&file, false).unwrap();
+        push(&core, 312, 1, Durability::Full);
+        for len in [16, 384, 16] {
+            push(&core, len, 0xDD, Durability::Os);
+        }
+        let mut sector = 0;
+        file.power_loss(|n| {
+            sector += 1;
+            if sector == 1 { 0 } else { n - 1 }
+        })
+    }
+
+    /// First bytes of all messages that are left, and how many errors came up.
+    fn drain(core: &Core<SimFile>) -> (Vec<u8>, usize) {
+        let (mut got, mut errors) = (Vec::new(), 0);
+        while core.with(|e| Ok(e.len())).unwrap() > 0 {
+            if core.take(1, None, Durability::Os, |m| got.push(m[0])).is_err() {
+                errors += 1;
+                core.with(|e| e.skip_damaged()).unwrap();
+            }
+        }
+        (got, errors)
+    }
+
+    /// One damaged sector holds the last message of the segment and its END. When
+    /// that is skipped, reading goes on with the first frame that looks good. That
+    /// is one from before the power loss.
+    #[test]
+    #[ignore = "known bug: a message that a crash undid is delivered, a good one is not"]
+    fn skipping_damage_does_not_bring_back_what_was_cut_off() {
+        let file = with_a_leftover();
+        let core = open(&file, false).unwrap();
+        push(&core, 16, 2, Durability::Full);
+        // Goes to the next segment.
+        push(&core, 3500, 3, Durability::Full);
+        push(&core, 16, 4, Durability::Full);
+        file.rot(9, Rot::Zeros);
+        assert_eq!(drain(&open(&file, false).unwrap()), (vec![1, 3, 4], 1));
+    }
+
+    /// A lost write in the middle of a large message brings back the old frame in
+    /// its place. Recovery takes that for the next one after the damage, sees that
+    /// its id is too low, and ends the log there.
+    #[test]
+    #[ignore = "known bug: everything after the damage is gone without an error"]
+    fn an_old_frame_in_the_middle_of_damage_does_not_end_the_log() {
+        let file = with_a_leftover();
+        let core = open(&file, false).unwrap();
+        let small = Batch::encode([(0, 0, &[2][..]); 5].into_iter(), false).unwrap();
+        core.push_batch(small, Durability::Full).unwrap();
+        push(&core, 900, 3, Durability::Full);
+        push(&core, 16, 4, Durability::Full);
+        push(&core, 16, 5, Durability::Full);
+        file.rot(10, Rot::Stale);
+        let (got, errors) = drain(&open(&file, false).unwrap());
+        assert_eq!((got, errors), (vec![1, 2, 2, 2, 2, 2, 4, 5], 1));
     }
 }

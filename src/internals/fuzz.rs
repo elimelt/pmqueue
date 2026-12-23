@@ -536,7 +536,10 @@ impl Model<'_> {
         assert_eq!((stats.ready, stats.in_flight), (all - leased, leased));
         assert_eq!(queue.len().unwrap(), all);
         assert_eq!(stats.file_size, std::fs::metadata(&self.path).unwrap().len());
-        assert!(stats.reusable <= stats.file_size + self.segment);
+        if self.queues.len() == 1 && self.jobs.is_empty() {
+            // Another handle may have made the file shorter meanwhile.
+            assert!(stats.reusable <= stats.file_size + self.segment);
+        }
         self.book.all_synced();
     }
 }

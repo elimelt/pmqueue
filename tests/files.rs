@@ -137,6 +137,29 @@ fn shrink_gives_the_space_of_a_backlog_back() {
 
 /// A message at the end of the file keeps the file long. Once it is gone the
 /// file has to become short, whichever segment it was in.
+/// Only the number is wrong, nothing comes of it.
+#[test]
+#[ignore = "known bug: free space is counted that the file doesn't have any more"]
+fn other_handles_notice_that_the_file_has_become_shorter() {
+    let temp = Temp::new();
+    let a = fast().segment_size(4096).open(temp.path()).unwrap();
+    let b = fast().open(temp.path()).unwrap();
+    for _ in 0..100 {
+        a.push(&[1; 1000]).unwrap();
+    }
+    a.pop_batch(100).unwrap();
+    a.sync().unwrap();
+    // The last segment is at the start of the file now.
+    for _ in 0..5 {
+        a.push(&[1; 1000]).unwrap();
+    }
+    a.pop_batch(4).unwrap();
+    b.stats().unwrap();
+    a.shrink().unwrap();
+    let stats = b.stats().unwrap();
+    assert!(stats.reusable <= stats.file_size, "{stats:?}");
+}
+
 #[test]
 fn shrink_works_right_after_the_last_message_was_popped() {
     let temp = Temp::new();

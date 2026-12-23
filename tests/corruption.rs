@@ -599,3 +599,68 @@ fn a_damaged_claim_does_not_lose_the_message_silently() {
     let (seen, errors) = count_after_reopening(&temp.path());
     assert!(seen == 3 || errors > 0, "{seen} of 3 messages and no error");
 }
+
+/// The end of the last but one segment is damaged, and so is the first frame of
+/// the last one. Its header and the other frames in it are good, and show that
+/// there was more.
+#[test]
+#[ignore = "known bug: the last segment is dropped without an error"]
+fn damage_on_both_sides_of_the_newest_segments_start_is_not_silent() {
+    let temp = Temp::new();
+    let queue = Options::new().segment_size(SEGMENT).open(temp.path()).unwrap();
+    for i in 0..100 {
+        queue.push(&numbered(i)).unwrap();
+    }
+    drop(queue);
+    let newest = newest_segment(&temp.path(), SEGMENT as usize);
+    overwrite(&temp.path(), newest - 1024, &[0x55; 1024]);
+    overwrite(&temp.path(), newest + 64 + 48, &[0x55; 8]);
+    let (seen, errors) = count_after_reopening(&temp.path());
+    assert!(errors > 0, "{seen} of 100 messages and no error");
+}
+
+/// `shrink` has moved the end of the log to the start of the file and cut off
+/// the segment before. Now one bit in the first frame of the newest segment is
+/// enough to lose the way there.
+#[test]
+#[ignore = "known bug: the newest segment is dropped"]
+fn a_damaged_segment_start_after_shrinking_loses_no_messages() {
+    let temp = Temp::new();
+    let queue = Options::new().segment_size(SEGMENT).open(temp.path()).unwrap();
+    queue.push_batch((0..40).map(numbered).collect::<Vec<_>>().iter()).unwrap();
+    for i in 40..80 {
+        queue.push(&numbered(i)).unwrap();
+    }
+    let receipts: Vec<_> =
+        queue.claim_batch(80, LONG).unwrap().into_iter().map(|d| d.into_parts().1).collect();
+    // One message in the middle stays.
+    let done: Vec<_> = receipts.iter().filter(|r| **r != receipts[50]).copied().collect();
+    assert_eq!(queue.ack_receipts(&done).unwrap(), 79);
+    queue.shrink().unwrap();
+    for i in 80..85 {
+        queue.push(&numbered(i)).unwrap();
+    }
+    drop(queue);
+    let newest = newest_segment_by_number(&temp.path(), SEGMENT as usize);
+    overwrite(&temp.path(), newest + 64 + 48, &[0x55]);
+    let queue = Options::new().exclusive(true).open(temp.path()).unwrap();
+    let mut got = Vec::new();
+    while !queue.is_empty().unwrap() {
+        match queue.pop() {
+            Ok(message) => got.push(message.unwrap().to_vec()),
+            Err(_) => drop(queue.skip_damaged().unwrap()),
+        }
+    }
+    let kept = (80..85).filter(|i| got.contains(&numbered(*i))).count();
+    assert_eq!(kept, 5, "good messages that were synced");
+}
+
+/// Start of the segment with the highest number, wherever it is.
+fn newest_segment_by_number(path: &Path, segment: usize) -> u64 {
+    let content = std::fs::read(path).unwrap();
+    let starts = (4096..content.len()).step_by(segment);
+    let segments = starts.filter(|at| &content[at + 4..at + 8] == b"SEGM");
+    segments
+        .max_by_key(|at| u64::from_le_bytes(content[at + 16..at + 24].try_into().unwrap()))
+        .unwrap() as u64
+}

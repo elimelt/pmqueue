@@ -9,11 +9,10 @@ use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::format::DATA_START;
 use crate::storage::Storage;
 
 pub(crate) const SECTOR: usize = 512;
-/// The sector that the first segment starts in.
-const FIRST_SEGMENT: usize = 4096 / SECTOR;
 
 /// A clock and a random number generator that tests seed.
 pub(crate) mod env {
@@ -122,10 +121,9 @@ impl Disk {
             let mut corpse = self.image();
             if let Some((buf, offset)) = write {
                 let mut part = part % (buf.len() + 1);
-                let blank = |n| sector(&self.durable, n).iter().all(|&b| b == 0);
-                if blank(0) || blank(FIRST_SEGMENT) {
-                    // Creating a file relies on whole sectors. Later writes
-                    // are cut off at any byte.
+                if offset <= DATA_START as usize {
+                    // Creating a file relies on whole sectors. Other writes are
+                    // cut off at any byte.
                     part = ((offset + part) / SECTOR * SECTOR).saturating_sub(offset);
                 }
                 corpse.write(&buf[..part], offset);
