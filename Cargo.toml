@@ -1,0 +1,29 @@
+[package]
+name = "pmqueue"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "An embedded, durable message queue in a single file. Like SQLite, but for queues."
+license = "MIT"
+repository = "https://github.com/elimelt/pmqueue"
+readme = "README.md"
+keywords = ["queue", "embedded", "persistent", "durable", "message-queue"]
+categories = ["database-implementations", "data-structures"]
+include = ["src/**", "tests/**", "examples/**", "docs/*.md", "README.md", "LICENSE"]
+
+[dependencies]
+crc32fast = "1.4"
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+tempfile = "3"
+
+[workspace]
+exclude = ["benchmarks"]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

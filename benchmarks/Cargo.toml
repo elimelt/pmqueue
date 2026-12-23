@@ -1,0 +1,15 @@
+[package]
+name = "pmqueue-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Benchmarks of pmqueue against its Java predecessor, SQLite and queue-file."
+
+[dependencies]
+pmqueue = { path = ".." }
+queue-file = "2"
+rusqlite = { version = "0.44", features = ["bundled"] }
+
+# What `cargo build --release` gives by default. No LTO, no special flags.
+[profile.release]
+opt-level = 3
