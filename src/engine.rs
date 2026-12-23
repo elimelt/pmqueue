@@ -239,6 +239,8 @@ pub(crate) struct Engine<S> {
     redo: Chunk,
     /// A write failed, so the file may hold more than this state knows about.
     suspect: bool,
+    /// The state is being rebuilt, so it need not make sense yet.
+    recovering: bool,
     /// Recovery cut off something that may have been damaged. It may also have
     /// been what said that earlier parts were on disk.
     cut: bool,
@@ -299,6 +301,7 @@ impl<S: Storage> Engine<S> {
             live: Chunk::default(),
             redo: Chunk::default(),
             suspect: false,
+            recovering: false,
             cut: false,
         };
         if create {
@@ -392,7 +395,7 @@ impl<S: Storage> Engine<S> {
                 let from = c.id.saturating_sub(taken.unwrap_or(0).into());
                 let open = self.st.lost_track.as_mut().is_some_and(|l| std::mem::take(&mut l.open));
                 if from > self.st.cursor.id && (open || taken.is_some()) {
-                    if self.st.segments.is_empty() {
+                    if self.recovering {
                         let gap = (self.st.cursor, from);
                         self.st.lost_track.get_or_insert_default().gaps.push(gap);
                     } else {
@@ -440,7 +443,7 @@ impl<S: Storage> Engine<S> {
 
     fn set_cursor(&mut self, c: Cursor) {
         // The same as in `set_lease`.
-        self.suspect |= c.id < self.st.cursor.id && !self.st.segments.is_empty();
+        self.suspect |= c.id < self.st.cursor.id && !self.recovering;
         let moved = c.seg > self.st.cursor.seg;
         self.st.cursor = c;
         if moved {
@@ -464,9 +467,8 @@ impl<S: Storage> Engine<S> {
             Some(_) => {}
             None => match self.st.segments.get_mut(&lease.seg) {
                 Some(s) => s.leased += 1,
-                // Somebody found out that a message we took for gone isn't. If
-                // there are no segments at all, this is recovery at work.
-                None => self.suspect |= !self.st.segments.is_empty(),
+                // Somebody found out that a message we took for gone isn't.
+                None => self.suspect |= !self.recovering,
             },
         }
     }
@@ -1765,8 +1767,21 @@ impl<S: Storage> Engine<S> {
         Ok(if damage || self.on_disk(found, seq)? { End::Damaged } else { End::Torn })
     }
 
-    /// Rebuilds the state from the file.
+    /// Rebuilds the state from the file, and delivers again what damage may have
+    /// taken from consumers.
     fn recover(&mut self) -> Result<()> {
+        self.recovering = true;
+        let found = self.rebuild();
+        self.recovering = false;
+        let found = found?;
+        match self.st.lost_track.take() {
+            Some(lost) => self.bring_back(lost, &found),
+            None => Ok(()),
+        }
+    }
+
+    /// Rebuilds the state from the file. Returns the segments in it.
+    fn rebuild(&mut self) -> Result<Found> {
         self.file_len = self.io.len()?;
         let data = self.file_len.saturating_sub(DATA_START);
         let slot_count = u32::try_from(data.div_ceil(self.segment_size))
@@ -1784,7 +1799,8 @@ impl<S: Storage> Engine<S> {
                 return Err(Error::Corrupt { what: "segment header", offset: DATA_START });
             }
             self.st = State::empty();
-            return self.create(None);
+            self.create(None)?;
+            return Ok(found);
         };
 
         // Start from the newest segment that can be trusted. Segments from its
@@ -1892,10 +1908,7 @@ impl<S: Storage> Engine<S> {
             (0..self.st.slot_count).filter(|s| !used.contains(s)).map(|s| (proof, s)).collect();
         self.live = Chunk::default();
         self.redo = Chunk::default();
-        match self.st.lost_track.take() {
-            Some(lost) => self.bring_back(lost, &found),
-            None => Ok(()),
-        }
+        Ok(found)
     }
 }
 
