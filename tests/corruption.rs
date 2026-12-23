@@ -568,7 +568,6 @@ fn count_after_reopening(path: &Path) -> (u32, u32) {
 /// The disk loses the sector with the start of the first segment, and there is
 /// no other segment yet, as in any queue that has seen less than 1 MiB.
 #[test]
-#[ignore = "known bug: the queue is created anew, and all messages are gone without an error"]
 fn a_lost_first_segment_header_does_not_empty_the_queue_silently() {
     let temp = Temp::new();
     let queue = Queue::open(temp.path()).unwrap();
@@ -583,7 +582,6 @@ fn a_lost_first_segment_header_does_not_empty_the_queue_silently() {
 
 /// The same with the superblock, which takes a file of at most 8 KiB.
 #[test]
-#[ignore = "known bug: the queue is created anew, and all messages are gone without an error"]
 fn a_lost_superblock_does_not_empty_the_queue_silently() {
     let temp = Temp::new();
     let queue = Options::new().segment_size(SEGMENT).open(temp.path()).unwrap();
@@ -600,7 +598,6 @@ fn a_lost_superblock_does_not_empty_the_queue_silently() {
 /// Their frames say that the cursor is past the message, so nothing reads the
 /// damaged frame again, and nobody knows that the message was only on loan.
 #[test]
-#[ignore = "known bug: the message is gone without an error"]
 fn a_damaged_claim_does_not_lose_the_message_silently() {
     let temp = Temp::new();
     let queue = Queue::open(temp.path()).unwrap();
@@ -621,7 +618,6 @@ fn a_damaged_claim_does_not_lose_the_message_silently() {
 /// the last one. Its header and the other frames in it are good, and show that
 /// there was more.
 #[test]
-#[ignore = "known bug: the last segment is dropped without an error"]
 fn damage_on_both_sides_of_the_newest_segments_start_is_not_silent() {
     let temp = Temp::new();
     let queue = Options::new().segment_size(SEGMENT).open(temp.path()).unwrap();
@@ -640,7 +636,6 @@ fn damage_on_both_sides_of_the_newest_segments_start_is_not_silent() {
 /// the segment before. Now one bit in the first frame of the newest segment is
 /// enough to lose the way there.
 #[test]
-#[ignore = "known bug: the newest segment is dropped"]
 fn a_damaged_segment_start_after_shrinking_loses_no_messages() {
     let temp = Temp::new();
     let queue = Options::new().segment_size(SEGMENT).open(temp.path()).unwrap();

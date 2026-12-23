@@ -21,18 +21,6 @@ use crate::queue::{Core, Durability, Options};
 use crate::sim::{Rot, SECTOR, SimFile, env};
 use crate::storage::Storage;
 
-/// Histories stay clear of bugs that are known and not fixed yet, so that they
-/// can find others. Each has an ignored test of its own. To be removed with the
-/// bug: a file whose creation was interrupted, or that lost its superblock or
-/// first segment header, is created anew when it shouldn't, or not when it should.
-const CREATION_BUGS: bool = true;
-/// The same for damage to a claim, which loses the message without an error.
-const CLAIM_BUG: bool = true;
-
-/// Damage in several places, or a lost write, can end the log too early without
-/// an error, or lead `skip_damaged` astray.
-const DAMAGE_BUGS: bool = true;
-
 /// Where the decisions of a history come from.
 pub(crate) enum Choices<'a> {
     /// A random number generator, for so many steps.
@@ -409,11 +397,7 @@ pub(crate) fn run_history(mut rng: Choices, seed: u64) {
         h.file.die_at(h.rng.below(4), h.rng.below(10_000));
         open_with(&h.file, &h.options).unwrap();
         let corpse = h.file.corpse().unwrap_or(h.file.kill());
-        if CREATION_BUGS {
-            h.file = corpse.power_loss(|n| h.rng.below(n));
-        } else {
-            h.crash(corpse);
-        }
+        h.crash(corpse);
     }
     h.open_all();
     while h.rng.next_step() && !(rots && h.rng.one_in(64)) {
@@ -835,12 +819,6 @@ impl<'a> Rotten<'a> {
                 _ => Rot::CopyOf(h.rng.below(sectors)),
             };
             let at = h.rng.below(sectors);
-            if DAMAGE_BUGS && (!damage.is_empty() || matches!(how, Rot::Stale)) {
-                continue;
-            }
-            if CREATION_BUGS && (at == 0 || at == DATA_START as usize / SECTOR) {
-                continue;
-            }
             // Outside of the log, a lost write can bring back the start of a
             // segment that was given up. That is not something to survive.
             if matches!(how, Rot::Stale) && !log.covers(at) {
@@ -853,11 +831,7 @@ impl<'a> Rotten<'a> {
             h.file.disk.lock().unwrap().versions.keys().copied().collect();
         let end = log.may_end_at(&good, &content(&h), &unsynced);
         let safe = |tag| h.book.past.iter().all(|past| past.messages.contains_key(tag));
-        let mut must: BTreeSet<u64> = h.book.now.messages.keys().copied().collect();
-        if CLAIM_BUG {
-            let claimed = log.claimed_in_damage(&good, &content(&h));
-            must.retain(|tag| !claimed.contains(tag));
-        }
+        let must: BTreeSet<u64> = h.book.now.messages.keys().copied().collect();
         Rotten {
             loose: must.iter().filter(|tag| !safe(tag)).copied().collect(),
             must: must
@@ -1094,21 +1068,6 @@ impl Log {
         self.frames.iter().find(|f| holds(&f.header)).expect("the message is there").pos
     }
 
-    /// Messages whose claim is in a damaged frame.
-    fn claimed_in_damage(&self, good: &[u8], bad: &[u8]) -> BTreeSet<u64> {
-        let mut tags = BTreeSet::new();
-        for f in self.frames.iter().filter(|f| !f.is_same(good, bad)) {
-            let ctl = &good[f.bytes()][FRAME_HEADER_LEN..][..f.header.ctl_len as usize];
-            read_ops(ctl, |op| {
-                if let Op::Lease(id, _) = op {
-                    tags.insert(id - 1);
-                }
-            })
-            .unwrap();
-        }
-        tags
-    }
-
     /// The first damaged frame that nothing on disk vouches for, if any: neither
     /// a later frame that says how much of the segment was on disk, nor a later
     /// segment that says that about segments.
@@ -1234,7 +1193,6 @@ mod tests {
     /// The start of the first segment reaches the disk and the superblock
     /// doesn't, twice in a row: once with each of two random file ids.
     #[test]
-    #[ignore = "known bug: the file can never be opened again"]
     fn losing_power_twice_while_creating_a_file_leaves_a_usable_one() {
         let mut file = SimFile::default();
         for kept in [8, 0] {
@@ -1299,7 +1257,6 @@ mod tests {
     /// that is skipped, reading goes on with the first frame that looks good. That
     /// is one from before the power loss.
     #[test]
-    #[ignore = "known bug: a message that a crash undid is delivered, a good one is not"]
     fn skipping_damage_does_not_bring_back_what_was_cut_off() {
         let file = with_a_leftover();
         let core = open(&file, false).unwrap();
@@ -1315,7 +1272,6 @@ mod tests {
     /// its place. Recovery takes that for the next one after the damage, sees that
     /// its id is too low, and ends the log there.
     #[test]
-    #[ignore = "known bug: everything after the damage is gone without an error"]
     fn an_old_frame_in_the_middle_of_damage_does_not_end_the_log() {
         let file = with_a_leftover();
         let core = open(&file, false).unwrap();
@@ -1368,7 +1324,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "known bug: the number of messages overflows"]
     fn a_crafted_cursor_does_no_harm() {
         let file = crafted(Cursor { id: 9, ..START }, &[]);
         if let Ok(core) = open(&file, false) {
@@ -1379,7 +1334,6 @@ mod tests {
     /// Opening makes a list of all slots up to the one that an END names, so it
     /// takes memory and time in proportion. Up to 100 GB with a higher number.
     #[test]
-    #[ignore = "known bug: takes as much memory as a crafted file says"]
     fn a_crafted_segment_number_does_no_harm() {
         let mut end = Vec::new();
         put_next(&mut end, &Next { seq: 2, slot: 100_000, slots: 1 });
@@ -1426,7 +1380,6 @@ mod tests {
     /// end of the log and goes on there. The first one saw the message when it was
     /// good, and goes on behind it. So they write over each other.
     #[test]
-    #[ignore = "known bug: a synced push is gone without an error"]
     fn handles_agree_where_the_log_ends_after_damage() {
         let file = SimFile::default();
         let core = open(&file, false).unwrap();

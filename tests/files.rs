@@ -161,7 +161,6 @@ fn shrink_gives_the_space_of_a_backlog_back() {
 /// file has to become short, whichever segment it was in.
 /// Only the number is wrong, nothing comes of it.
 #[test]
-#[ignore = "known bug: free space is counted that the file doesn't have any more"]
 fn other_handles_notice_that_the_file_has_become_shorter() {
     let temp = Temp::new();
     let a = fast().segment_size(4096).open(temp.path()).unwrap();

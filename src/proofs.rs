@@ -89,6 +89,7 @@ pub(crate) fn ops_from_anything(b: &[u8]) {
             Op::Lease(..) => LEASE_ENTRY_LEN,
             Op::Ack(_) => 8,
             Op::Next(_) => 17,
+            Op::Taken(_) => 5,
         };
     });
     if b.is_empty() {
@@ -104,6 +105,7 @@ pub(crate) fn op_round_trip(op: Op, cut: usize) {
         Op::Lease(id, l) => put_leases(&mut b, std::iter::once((*id, l))),
         Op::Ack(id) => put_acks(&mut b, &[*id]),
         Op::Next(n) => put_next(&mut b, n),
+        Op::Taken(n) => put_taken(&mut b, *n),
     }
     let mut found = None;
     assert!(read_ops(&b, |op| found = Some(op)).is_some());
@@ -272,7 +274,7 @@ mod harnesses {
     #[kani::proof]
     #[kani::unwind(6)]
     fn ops_encode_and_decode() {
-        let op = match kani::any::<u8>() % 4 {
+        let op = match kani::any::<u8>() % 5 {
             0 => Op::Cursor(Cursor {
                 seg: kani::any(),
                 frame: kani::any(),
@@ -290,7 +292,8 @@ mod harnesses {
                 Op::Lease(kani::any(), lease)
             }
             2 => Op::Ack(kani::any()),
-            _ => Op::Next(Next { seq: kani::any(), slot: kani::any(), slots: kani::any() }),
+            3 => Op::Next(Next { seq: kani::any(), slot: kani::any(), slots: kani::any() }),
+            _ => Op::Taken(kani::any()),
         };
         op_round_trip(op, kani::any());
     }
@@ -355,12 +358,13 @@ mod tests {
     }
 
     fn op() -> impl Strategy<Value = Op> {
-        (0..4, number(), number(), number(), number(), small(), small()).prop_map(
+        (0..5, number(), number(), number(), number(), small(), small()).prop_map(
             |(which, a, b, c, d, e, f)| match which {
                 0 => Op::Cursor(Cursor { seg: a, frame: b, rec: e, id: c }),
                 1 => Op::Lease(d, Lease { seg: a, frame: b, rec: e, attempts: f, deadline_ms: c }),
                 2 => Op::Ack(a),
-                _ => Op::Next(Next { seq: a, slot: e, slots: f }),
+                3 => Op::Next(Next { seq: a, slot: e, slots: f }),
+                _ => Op::Taken(e),
             },
         )
     }
@@ -376,6 +380,7 @@ mod tests {
                         Op::Lease(id, l) => put_leases(&mut b, [(*id, l); 2].into_iter()),
                         Op::Ack(id) => put_acks(&mut b, &[*id; 3]),
                         Op::Next(n) => put_next(&mut b, n),
+                        Op::Taken(n) => put_taken(&mut b, *n),
                     }
                 }
                 for (at, byte) in changes.into_iter().filter(|_| !ops.is_empty()) {
