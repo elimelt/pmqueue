@@ -388,22 +388,9 @@ impl<S: Storage> Engine<S> {
         self.st.tail.last = start;
         self.st.tail.synced = self.st.tail.synced.max(h.synced);
         let mut next = None;
-        let mut taken = None;
+        let mut cursors = (None, None);
         let parsed = read_ops(ctl, |op| match op {
-            Op::Cursor(c) => {
-                // Whoever wrote this had the cursor here before.
-                let from = c.id.saturating_sub(taken.unwrap_or(0).into());
-                let open = self.st.lost_track.as_mut().is_some_and(|l| std::mem::take(&mut l.open));
-                if from > self.st.cursor.id && (open || taken.is_some()) {
-                    if self.recovering {
-                        let gap = (self.st.cursor, from);
-                        self.st.lost_track.get_or_insert_default().gaps.push(gap);
-                    } else {
-                        self.suspect = true;
-                    }
-                }
-                self.set_cursor(c);
-            }
+            Op::Cursor(c) => cursors = (cursors.1, Some(c)),
             Op::Lease(id, lease) => self.set_lease(id, lease),
             Op::Ack(id) => {
                 if let Some(lost) = &mut self.st.lost_track {
@@ -412,8 +399,21 @@ impl<S: Storage> Engine<S> {
                 self.drop_lease(id);
             }
             Op::Next(n) => next = Some(n),
-            Op::Taken(n) => taken = Some(n),
         });
+        if let (before, Some(c)) = cursors {
+            // Whoever wrote this had the cursor here before.
+            let from = before.unwrap_or(c).id;
+            let open = self.st.lost_track.as_mut().is_some_and(|l| std::mem::take(&mut l.open));
+            if from > self.st.cursor.id && (open || before.is_some()) {
+                if self.recovering {
+                    let gap = (self.st.cursor, from);
+                    self.st.lost_track.get_or_insert_default().gaps.push(gap);
+                } else {
+                    self.suspect = true;
+                }
+            }
+            self.set_cursor(c);
+        }
         let next_ok =
             next.is_none_or(|n| n.seq == self.st.tail.seq + 1 && self.can_be(n.slot, n.slots));
         if parsed.is_none() || next.is_some() != (h.flags & FLAG_END != 0) || !next_ok {
@@ -1075,9 +1075,7 @@ impl<S: Storage> Engine<S> {
     /// Adds a move of the cursor, unless it is there already.
     fn put_move(&self, buf: &mut Vec<u8>, to: &Cursor) {
         if *to != self.st.cursor {
-            if let Ok(count) = u32::try_from(to.id.saturating_sub(self.st.cursor.id)) {
-                put_taken(buf, count);
-            }
+            put_cursor(buf, &self.st.cursor);
             put_cursor(buf, to);
         }
     }

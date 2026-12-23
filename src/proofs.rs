@@ -89,7 +89,6 @@ pub(crate) fn op_from_anything(b: &[u8]) {
             Op::Lease(..) => LEASE_ENTRY_LEN,
             Op::Ack(_) => 8,
             Op::Next(_) => 17,
-            Op::Taken(_) => 5,
         };
     });
     if let Some(rest) = rest {
@@ -121,7 +120,6 @@ pub(crate) fn op_round_trip(op: Op, cut: usize) {
         Op::Lease(id, l) => put_leases(&mut b, std::iter::once((*id, l))),
         Op::Ack(id) => put_acks(&mut b, &[*id]),
         Op::Next(n) => put_next(&mut b, n),
-        Op::Taken(n) => put_taken(&mut b, *n),
     }
     let mut found = None;
     assert!(read_ops(&b, |op| found = Some(op)).is_some());
@@ -279,7 +277,7 @@ mod harnesses {
         frame_len_is_enough(any_frame_header());
     }
 
-    /// One step in any 0 to 48 bytes: a cursor, a NEXT, a TAKEN, a lease, or up to
+    /// One step in any 0 to 48 bytes: a cursor, a NEXT, a lease, or up to
     /// 5 acknowledgements. A section is read in such steps.
     #[kani::proof]
     #[kani::unwind(7)]
@@ -324,13 +322,6 @@ mod harnesses {
     fn next_encodes_and_decodes() {
         let next = Next { seq: kani::any(), slot: kani::any(), slots: kani::any() };
         op_round_trip(Op::Next(next), kani::any());
-    }
-
-    /// Any TAKEN, cut off anywhere.
-    #[kani::proof]
-    #[kani::unwind(6)]
-    fn taken_encodes_and_decodes() {
-        op_round_trip(Op::Taken(kani::any()), kani::any());
     }
 
     /// Any 0 to 96 bytes, read at any offset at all.
@@ -400,13 +391,12 @@ mod tests {
     }
 
     fn op() -> impl Strategy<Value = Op> {
-        (0..5, number(), number(), number(), number(), small(), small()).prop_map(
+        (0..4, number(), number(), number(), number(), small(), small()).prop_map(
             |(which, a, b, c, d, e, f)| match which {
                 0 => Op::Cursor(Cursor { seg: a, frame: b, rec: e, id: c }),
                 1 => Op::Lease(d, Lease { seg: a, frame: b, rec: e, attempts: f, deadline_ms: c }),
                 2 => Op::Ack(a),
-                3 => Op::Next(Next { seq: a, slot: e, slots: f }),
-                _ => Op::Taken(e),
+                _ => Op::Next(Next { seq: a, slot: e, slots: f }),
             },
         )
     }
@@ -422,7 +412,6 @@ mod tests {
                         Op::Lease(id, l) => put_leases(&mut b, [(*id, l); 2].into_iter()),
                         Op::Ack(id) => put_acks(&mut b, &[*id; 3]),
                         Op::Next(n) => put_next(&mut b, n),
-                        Op::Taken(n) => put_taken(&mut b, *n),
                     }
                 }
                 for (at, byte) in changes.into_iter().filter(|_| !ops.is_empty()) {

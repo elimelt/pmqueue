@@ -291,12 +291,11 @@ pub fn decode(data: &[u8]) {
         4 => {
             let (a, b, c) = (header.first_id, header.time_ms, place.off);
             let (d, e) = (header.prev, header.salt);
-            let op = match header.crc % 5 {
+            let op = match header.crc % 4 {
                 0 => Op::Cursor(Cursor { seg: a, frame: b, rec: d, id: c }),
                 1 => Op::Lease(a, Lease { seg: b, frame: c, rec: d, attempts: e, deadline_ms: b }),
                 2 => Op::Ack(a),
-                3 => Op::Next(Next { seq: a, slot: d, slots: e }),
-                _ => Op::Taken(d),
+                _ => Op::Next(Next { seq: a, slot: d, slots: e }),
             };
             proofs::op_round_trip(op, header.count as usize % 64);
         }

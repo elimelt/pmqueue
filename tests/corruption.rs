@@ -684,7 +684,7 @@ fn push_len(n: u64) -> u64 {
 
 /// Length of a frame that hands out `n` messages, all of them for the first time.
 fn claim_len(n: u64) -> u64 {
-    (48 + 5 + 40 * n + 5 + 29u64).next_multiple_of(8)
+    (48 + 5 + 40 * n + 2 * 29u64).next_multiple_of(8)
 }
 
 /// Two claims are damaged, and one lies between messages that the other handed
