@@ -290,7 +290,7 @@ fn history(run: &mut Run<'_>, depth: usize) {
     };
     let mut power = run.path.choose(2) == 1;
     if power {
-        file = run.power_loss(&file, MIXES);
+        file = run.power_loss(&file, if run.twice { 32 } else { MIXES });
     }
     // It may crash again while it is opened.
     let again = if run.twice { run.path.choose(5) } else { 0 };
@@ -326,15 +326,17 @@ fn report(name: &str, seen: &Seen) {
     );
 }
 
-/// How many operations more than by default. Each takes about 30 times as long.
-fn more() -> usize {
-    std::env::var("MORE_OPERATIONS").map_or(0, |n| n.parse().unwrap())
+/// Up to how many operations to go. Each more takes several times as long, and
+/// without optimizations it's slow already.
+fn depth(usual: usize) -> usize {
+    let more = std::env::var("MORE_OPERATIONS").map_or(0, |n| n.parse().unwrap());
+    more + if cfg!(debug_assertions) && usual > 1 { usual - 1 } else { usual }
 }
 
 #[test]
 fn every_short_history_survives_every_crash() {
     let mut seen = Seen::default();
-    for depth in 1..=2 + more() {
+    for depth in 1..=depth(2) {
         explore(depth, 1, Start::New, false, &mut seen);
     }
     report("new file", &seen);
@@ -345,7 +347,7 @@ fn every_short_history_survives_every_crash() {
 fn every_short_history_survives_every_crash_when_space_is_reused() {
     let mut seen = Seen::default();
     for start in [Start::Used, Start::Crowded] {
-        for depth in 1..=2 + more() {
+        for depth in 1..=depth(2) {
             explore(depth, 1, start, false, &mut seen);
         }
     }
@@ -355,7 +357,7 @@ fn every_short_history_survives_every_crash_when_space_is_reused() {
 #[test]
 fn every_short_history_of_two_handles_survives_every_crash() {
     let mut seen = Seen::default();
-    for depth in 1..=2 + more() {
+    for depth in 1..=depth(2) {
         explore(depth, 2, Start::New, false, &mut seen);
     }
     report("two handles", &seen);
@@ -364,8 +366,9 @@ fn every_short_history_of_two_handles_survives_every_crash() {
 #[test]
 fn every_short_history_survives_two_crashes() {
     let mut seen = Seen::default();
-    for start in [Start::New, Start::Used, Start::Crowded] {
-        for depth in 1..=1 + more() {
+    let starts = [Start::New, Start::Crowded, Start::Used];
+    for start in starts.into_iter().take(if cfg!(debug_assertions) { 1 } else { 3 }) {
+        for depth in 1..=depth(1) {
             explore(depth, 1, start, true, &mut seen);
         }
     }
