@@ -46,6 +46,12 @@ mod storage;
 
 #[cfg(test)]
 mod crash_tests;
+#[cfg(any(fuzzing, pmqueue_internals))]
+#[doc(hidden)]
+pub mod internals;
+#[cfg(any(test, fuzzing, pmqueue_internals))]
+#[cfg_attr(not(test), allow(dead_code))]
+mod sim;
 
 pub use engine::{Receipt, Stats};
 pub use error::{Error, Result};
@@ -55,21 +61,21 @@ pub use queue::{Delivery, Durability, Options, Queue};
 /// The sources of nondeterminism, in one place so that a crash test can be
 /// replayed from its seed.
 mod env {
-    #[cfg(not(test))]
+    #[cfg(not(any(test, fuzzing)))]
     pub(crate) fn now_ms() -> u64 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64)
     }
 
-    #[cfg(not(test))]
+    #[cfg(not(any(test, fuzzing)))]
     pub(crate) fn random() -> u64 {
         use std::hash::{BuildHasher, Hasher};
         std::collections::hash_map::RandomState::new().build_hasher().finish()
     }
 
-    #[cfg(test)]
-    pub(crate) use crate::crash_tests::env::{now_ms, random};
+    #[cfg(any(test, fuzzing))]
+    pub(crate) use crate::sim::env::{now_ms, random};
 }
 
 #[cfg(doctest)]
