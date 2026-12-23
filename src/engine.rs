@@ -1364,7 +1364,7 @@ impl<S: Storage> Engine<S> {
         const HEAD: u64 = FRAME_HEADER_LEN as u64;
         let mut want = if recovering { READ_AHEAD } else { HEAD };
         self.scan.clear();
-        self.scan_ends = false;
+        (self.scan_start, self.scan_ends) = (self.st.tail.off, false);
         if !recovering && !self.tail_is_there()? {
             return Ok(false);
         }

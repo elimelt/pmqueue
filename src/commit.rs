@@ -109,7 +109,8 @@ impl Ticket {
     }
 
     pub fn call(&self, call: Call) {
-        self.call.store(call as u32, Ordering::Release);
+        // A plain store would do, but `loom` lets it get lost to the swap in `wait`.
+        self.call.swap(call as u32, Ordering::AcqRel);
         self.thread.unpark();
     }
 

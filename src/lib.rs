@@ -41,6 +41,8 @@ mod engine;
 mod error;
 mod format;
 pub mod legacy;
+#[cfg(all(test, loom))]
+mod loom_tests;
 mod message;
 #[cfg(any(test, fuzzing, kani))]
 mod proofs;

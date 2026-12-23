@@ -52,4 +52,8 @@ impl Event {
             happened = self.1.wait(happened).unwrap();
         }
     }
+
+    pub fn is_set(&self) -> bool {
+        *self.0.lock().unwrap()
+    }
 }
