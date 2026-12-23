@@ -6,8 +6,8 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, TryLockError};
 use std::time::{Duration, Instant};
 
-use crate::commit::{Call, Crews, Gate, Outcome, Output, Ticket, Work};
-use crate::engine::{Batch, Config, Engine, Pos, Receipt, Stats};
+use crate::commit::{Call, Crews, Done, Gate, Outcome, Output, Part, Ticket, Work};
+use crate::engine::{Batch, Config, Engine, Receipt, Stats};
 use crate::env;
 use crate::error::{Error, Result};
 use crate::format::valid_segment_size;
@@ -385,7 +385,7 @@ impl<S: Storage> Core<S> {
         results
     }
 
-    /// Does the work, which `sync_part` then syncs.
+    /// Does the work, which then has to be synced.
     fn do_part(&self, part: &mut Part, works: &mut [Work<'_>]) {
         let Ok(mut engine) = self.engine.lock() else {
             part.results.extend(works.iter().map(|_| Err(Error::Poisoned)));
@@ -404,27 +404,13 @@ impl<S: Storage> Core<S> {
         self.leave();
     }
 
-    fn sync_part(&self, part: Part) -> (Vec<Result<Outcome>>, Duration) {
-        let start = Instant::now();
-        let ok = part
-            .last
-            .is_none_or(|(pos, rewinds)| self.gate.sync_to(pos, rewinds, &*self.io).is_ok());
-        let took = start.elapsed();
-        let outcome = |(output, pos): (Output, Option<Pos>)| {
-            (output, if ok || pos.is_none() { Ok(()) } else { Err(Error::SyncFailed) })
-        };
-        (part.results.into_iter().map(|r| r.map(outcome)).collect(), took)
-    }
-
     /// Does the work, or has another thread do it. With `sync` it is on disk
     /// afterwards.
     fn submit(&self, mut work: Work<'_>, sync: bool) -> Result<Outcome> {
         if sync {
-            return self.crews.submit(
-                work,
-                |part, works| self.do_part(part, works),
-                |part| self.sync_part(part),
-            );
+            return self
+                .crews
+                .submit(work, &self.gate, &*self.io, |part, works| self.do_part(part, works));
         }
         let Some(mut engine) = self.try_engine()? else {
             return self.stand_in_line(work.into_owned());
@@ -573,17 +559,6 @@ impl<S: Storage> Core<S> {
         self.submit(Work::Nothing, true)?.1
     }
 }
-
-/// Work that is done and not synced yet.
-#[derive(Default)]
-struct Part {
-    results: Vec<Done>,
-    /// How far the log goes with it, and how many rewinds there had been.
-    last: Option<(Pos, u32)>,
-}
-
-/// What came of some work, and how far the log goes with it if that has changed.
-type Done = Result<(Output, Option<Pos>)>;
 
 fn act<S: Storage>(engine: &mut Engine<S>, work: &mut Work<'_>, sync: bool) -> Done {
     match work {

@@ -16,6 +16,7 @@ use loom::sync::Arc;
 use loom::sync::atomic::AtomicUsize;
 use loom::thread;
 
+use crate::commit::SLOW;
 use crate::engine::Batch;
 use crate::error::Error;
 use crate::message::NewMessage;
@@ -142,7 +143,17 @@ fn sorted(mut v: Vec<u8>) -> Vec<u8> {
     v
 }
 
+/// Goes through all orders, once as if syncs were slow and once as if not.
 fn check(preemptions: usize, f: impl Fn() + Sync + Send + 'static) {
+    let f = std::sync::Arc::new(f);
+    for slow in [false, true] {
+        SLOW.set(slow);
+        let f = f.clone();
+        check_orders(preemptions, move || f());
+    }
+}
+
+fn check_orders(preemptions: usize, f: impl Fn() + Sync + Send + 'static) {
     let more = std::env::var("MORE_PREEMPTIONS").map_or(0, |n| n.parse().unwrap());
     let mut model = loom::model::Builder::new();
     model.preemption_bound = Some(preemptions + more);
