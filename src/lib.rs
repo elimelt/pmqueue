@@ -39,6 +39,8 @@ compile_error!("pmqueue supports Unix-like systems only, for now");
 mod commit;
 mod engine;
 mod error;
+#[cfg(all(test, not(loom)))]
+mod exhaustive_tests;
 mod format;
 pub mod legacy;
 #[cfg(all(test, loom))]

@@ -202,9 +202,10 @@ fn three_threads_that_do_not_sync() {
         };
         at_once((1..=3).map(run).collect());
         assert_eq!(sorted(contents(&queue)), [1, 2, 3]);
-        assert_eq!(sorted(contents(&open(&file_with(file.current.lock().unwrap().clone()), true))), [
-            1, 2, 3
-        ]);
+        assert_eq!(
+            sorted(contents(&open(&file_with(file.current.lock().unwrap().clone()), true))),
+            [1, 2, 3]
+        );
     });
 }
 

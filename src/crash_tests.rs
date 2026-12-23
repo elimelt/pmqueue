@@ -103,7 +103,7 @@ pub(crate) struct State {
 }
 
 impl State {
-    fn of(core: &Core<SimFile>) -> Result<State> {
+    pub(crate) fn of(core: &Core<SimFile>) -> Result<State> {
         let mut state = State::default();
         let mut last_fresh = 0;
         core.with(|e| {
