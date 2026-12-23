@@ -1597,7 +1597,8 @@ impl<S: Storage> Engine<S> {
                     }
                     Err(e) => return Err(e),
                 }
-                if next.id <= c.id {
+                // Damage without messages in it moves the place, but not the id.
+                if (next.seg, next.frame, next.rec) <= (c.seg, c.frame, c.rec) || next.id < c.id {
                     break;
                 }
                 c = next;
