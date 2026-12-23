@@ -388,12 +388,15 @@ impl<S: Storage> Engine<S> {
         let mut taken = None;
         let parsed = read_ops(ctl, |op| match op {
             Op::Cursor(c) => {
-                if let Some(lost) = &mut self.st.lost_track
-                    && std::mem::take(&mut lost.open)
-                {
-                    let known = c.id.saturating_sub(taken.unwrap_or(0).into());
-                    if known > self.st.cursor.id {
-                        lost.gaps.push((self.st.cursor, known));
+                // Whoever wrote this had the cursor here before.
+                let from = c.id.saturating_sub(taken.unwrap_or(0).into());
+                let open = self.st.lost_track.as_mut().is_some_and(|l| std::mem::take(&mut l.open));
+                if from > self.st.cursor.id && (open || taken.is_some()) {
+                    if self.st.segments.is_empty() {
+                        let gap = (self.st.cursor, from);
+                        self.st.lost_track.get_or_insert_default().gaps.push(gap);
+                    } else {
+                        self.suspect = true;
                     }
                 }
                 self.set_cursor(c);
@@ -1367,7 +1370,7 @@ impl<S: Storage> Engine<S> {
         }
         loop {
             if let Some(next) = self.st.tail.sealed {
-                let Some(entry) = self.read_entry(next)? else {
+                let Some((entry, agrees)) = self.read_entry(next)? else {
                     // Either nobody has written that segment yet, or it came
                     // and went. Only a full scan can tell.
                     return Ok(recovering);
@@ -1375,7 +1378,10 @@ impl<S: Storage> Engine<S> {
                 self.enter(next, entry);
                 self.scan.clear();
                 self.scan_ends = false;
-                if self.st.lost_track.is_some() {
+                if !agrees {
+                    if !recovering {
+                        return Ok(false);
+                    }
                     self.take_stock(next)?;
                 }
             }
@@ -1418,18 +1424,25 @@ impl<S: Storage> Engine<S> {
     }
 
     /// Checks the start of segment `next`, which follows the current tail.
-    fn read_entry(&self, next: Next) -> Result<Option<Start>> {
+    /// Also returns whether its snapshot agrees with this state on what has been
+    /// delivered.
+    fn read_entry(&self, next: Next) -> Result<Option<(Start, bool)>> {
         let Some((header, key)) = self.read_segment_header(next.slot)? else {
             return Ok(None);
         };
         if header.seq != next.seq || header.link != self.st.tail.crc || header.slots != next.slots {
             return Ok(None);
         }
-        Ok(self.read_snapshot(&header, key)?.map(|(h, _)| Start {
-            off: SEGMENT_HEADER_LEN as u64 + h.frame_len(),
-            crc: h.crc,
-            key,
-        }))
+        let Some((h, body)) = self.read_snapshot(&header, key)? else { return Ok(None) };
+        let (mut cursor, mut leases) = (0, 0);
+        let _ = read_ops(&body, |op| match op {
+            Op::Cursor(c) => cursor = c.id,
+            Op::Lease(..) => leases += 1,
+            _ => {}
+        });
+        let agrees = cursor == self.st.cursor.id && leases == self.st.leases.len();
+        let off = SEGMENT_HEADER_LEN as u64 + h.frame_len();
+        Ok(Some((Start { off, crc: h.crc, key }, agrees)))
     }
 
     fn read_segment_header(&self, slot: u32) -> Result<Option<(SegmentHeader, u32)>> {
