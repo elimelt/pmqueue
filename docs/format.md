@@ -119,8 +119,8 @@ A sequence of operations, applied in order before the frame's messages are added
   two of them, for the place before it and the place after it.
 - If a frame has two, the first says where the writer had the cursor before. A
   reader that has it elsewhere has not seen what the writer saw, so there is damage
-  between them. Files written before December 2026 only have the second, and a
-  reader may ignore the first.
+  between them. The first version of pmqueue (19c4c99) only writes the second, and
+  takes both for two moves, which ends in the same place.
 - LEASE creates or replaces the leases of messages that were delivered and not
   acknowledged. The deadline is in milliseconds since 1970.
 - ACK removes leases, and with them the messages.

@@ -179,7 +179,7 @@ What didn't, and was taken out again:
 No single method covers everything, so this says what each one does and doesn't.
 
 **Proved for all values, with [Kani](https://model-checking.github.io/kani/)**
-(`src/proofs.rs`, 16 proofs, run by CI). They are about the encoding, not about
+(`src/proofs.rs`, 15 proofs, run by CI). They are about the encoding, not about
 the engine:
 
 - Superblocks, segment headers, frame headers and each kind of operation decode to

@@ -28,6 +28,8 @@ const KNOWN_FLAGS: u16 = FLAG_SNAPSHOT | FLAG_END | FLAG_TIMES;
 
 const TIME_MASK: u64 = (1 << 48) - 1;
 
+// Versions that don't know an operation take it for damage, so a new one needs a
+// new `VERSION`.
 const OP_CURSOR: u8 = 1;
 const OP_LEASE: u8 = 2;
 const OP_ACK: u8 = 3;
