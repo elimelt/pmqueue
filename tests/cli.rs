@@ -70,3 +70,15 @@ fn mistakes_are_reported_and_create_nothing() {
         assert!(!path.exists(), "{args:?} created a file");
     }
 }
+
+#[test]
+fn a_file_name_without_a_directory_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pmqueue"));
+        command.args(args).current_dir(dir.path()).output().unwrap()
+    };
+    assert!(run(&["push", "q.pmq", "here"]).status.success());
+    assert_eq!(run(&["pop", "q.pmq"]).stdout, b"here\n");
+    assert!(dir.path().join("q.pmq").exists());
+}

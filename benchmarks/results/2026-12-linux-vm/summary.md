@@ -1,6 +1,6 @@
 # Benchmark results
 
-Intel(R) Xeon(R) Processor @ 2.10GHz, 4 CPUs, Linux 6.18.44-fc-v4990 x86_64. The queue files are on ext4 (rw,relatime,discard,nobarrier,no_prefetch_block_bitmaps,resv_strict,resuid=65534,resgid=65534). Java: OpenJDK Runtime Environment (build 21.0.13.1+2-1-24.04.1-Ubuntu). rustc 1.97.0 (2d8144b78 2026-07-07). SQLite 3.55.0. queue-file 2.0.0. pmqueue at ac02932, Java baseline at db0e464. Trials: 5.
+Intel(R) Xeon(R) Processor @ 2.10GHz, 4 CPUs, Linux 6.18.44-fc-v5705 x86_64. The queue files are on ext4 (rw,relatime,discard,nobarrier,no_prefetch_block_bitmaps,resv_strict,resuid=65534,resgid=65534). Java: OpenJDK Runtime Environment (build 21.0.13.1+2-1-24.04.1-Ubuntu). rustc 1.97.0 (2d8144b78 2026-07-07). SQLite 3.55.0. queue-file 2.0.0. pmqueue at 860d35d, Java baseline at db0e464. Trials: 5.
 
 **The file system is mounted with `nobarrier`: a sync writes the data to the disk but does not flush the disk's own cache, so syncs are cheaper here than on most machines, and may not survive a loss of power.**
 
@@ -12,16 +12,16 @@ Messages per second, or pairs of push and pop per second. Every call is on disk 
 
 | operation | payload | java | pmqueue | pmqueue-excl | sqlite | queue-file | pmqueue vs java | pmqueue-excl vs java |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| push | 64 B | 7.11K (6.21K–8.23K) | 13.3K (12.0K–16.1K) | 15.6K (13.1K–16.3K) | 6.98K (5.66K–9.33K) | 7.81K (6.35K–8.46K) | 1.88x | 2.19x |
-| push | 1,024 B | 6.02K (5.65K–7.26K) | 12.4K (11.3K–18.0K) | 13.8K (13.6K–19.9K) | 6.37K (5.14K–8.19K) | 5.36K (4.55K–6.22K) | 2.06x | 2.29x |
-| push | 8,192 B | 4.25K (3.80K–4.47K) | 9.82K (9.18K–14.4K) | 10.4K (8.68K–13.5K) | 5.72K (5.19K–7.46K) | 3.88K (2.38K–4.98K) | 2.31x | 2.45x |
-| push | 65,536 B | 2.13K (1.76K–2.51K) | 3.63K (3.09K–4.20K) | 3.77K (3.35K–4.21K) | 2.41K (2.27K–2.99K) | 2.57K (2.19K–3.09K) | 1.70x | 1.77x |
-| pop | 64 B | 8.72K (6.58K–10.7K) | 15.8K (14.4K–26.1K) | 17.0K (12.6K–23.6K) | 6.66K (5.93K–8.66K) | 16.0K (13.6K–17.5K) | 1.82x | 1.95x |
-| pop | 1,024 B | 7.38K (6.24K–8.39K) | 15.5K (13.5K–15.9K) | 15.7K (11.9K–17.9K) | 8.24K (6.20K–9.16K) | 16.6K (14.4K–16.9K) | 2.09x | 2.13x |
-| pop | 8,192 B | 6.40K (6.23K–10.6K) | 13.0K (12.5K–16.1K) | 14.2K (13.1K–18.1K) | 6.04K (4.98K–7.42K) | 12.4K (10.8K–14.4K) | 2.02x | 2.22x |
-| pop | 65,536 B | 4.85K (3.38K–6.85K) | 12.5K (9.35K–14.4K) | 10.7K (8.71K–13.7K) | 4.21K (3.07K–4.87K) | 9.72K (9.09K–12.9K) | 2.58x | 2.20x |
-| push + pop | 1,024 B | 2.97K (2.93K–3.18K) | 6.59K (5.71K–9.74K) | 7.24K (6.55K–7.69K) | 3.13K (2.35K–4.45K) | 1.77K (1.02K–1.94K) | 2.22x | 2.44x |
-| claim + ack | 1,024 B |  | 12.0K (10.5K–18.3K) | 14.6K (10.2K–15.6K) |  |  |  |  |
+| push | 64 B | 8.34K (6.29K–10.2K) | 15.5K (14.8K–16.1K) | 16.2K (15.4K–22.8K) | 8.42K (6.73K–10.3K) | 7.74K (7.10K–8.86K) | 1.85x | 1.95x |
+| push | 1,024 B | 5.82K (5.49K–6.27K) | 12.9K (11.8K–13.6K) | 16.7K (13.4K–20.9K) | 7.47K (7.21K–9.40K) | 6.92K (5.44K–8.47K) | 2.22x | 2.87x |
+| push | 8,192 B | 4.09K (3.49K–5.81K) | 9.46K (8.42K–14.6K) | 10.7K (8.99K–13.1K) | 5.70K (5.14K–6.20K) | 3.55K (2.99K–4.82K) | 2.31x | 2.61x |
+| push | 65,536 B | 2.02K (1.91K–2.23K) | 3.48K (3.27K–3.77K) | 3.81K (3.60K–4.13K) | 2.45K (2.15K–3.00K) | 2.73K (2.49K–2.82K) | 1.72x | 1.89x |
+| pop | 64 B | 7.32K (6.12K–9.48K) | 14.9K (14.3K–19.9K) | 17.0K (15.6K–23.0K) | 5.07K (4.00K–9.11K) | 16.0K (13.4K–17.0K) | 2.04x | 2.32x |
+| pop | 1,024 B | 7.97K (5.55K–9.07K) | 17.2K (9.92K–20.2K) | 15.8K (14.9K–24.2K) | 7.57K (5.84K–10.6K) | 16.1K (14.9K–23.9K) | 2.16x | 1.98x |
+| pop | 8,192 B | 6.48K (5.96K–8.10K) | 14.5K (13.6K–17.2K) | 13.2K (10.2K–18.7K) | 5.82K (4.48K–7.21K) | 14.4K (10.8K–17.6K) | 2.24x | 2.03x |
+| pop | 65,536 B | 4.31K (3.65K–5.52K) | 10.6K (9.60K–12.9K) | 11.6K (10.2K–14.2K) | 3.83K (3.01K–4.44K) | 10.4K (8.89K–13.0K) | 2.47x | 2.69x |
+| push + pop | 1,024 B | 3.32K (3.05K–3.56K) | 7.39K (6.26K–10.1K) | 8.39K (7.20K–11.9K) | 3.61K (3.26K–4.40K) | 2.01K (1.65K–2.48K) | 2.22x | 2.52x |
+| claim + ack | 1,024 B |  | 17.6K (13.9K–18.4K) | 14.2K (11.1K–21.5K) |  |  |  |  |
 
 ## Synced per operation, latency
 
@@ -29,19 +29,19 @@ Median time in µs for a push followed by a pop, both synced. Lower is better.
 
 | operation | payload | java | pmqueue | pmqueue-excl | sqlite | queue-file | pmqueue vs java | pmqueue-excl vs java |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| push + pop | 1,024 B | 273 (261–281) | 108 (82.0–136) | 109 (100–110) | 239 (208–285) | 498 (414–580) | 2.53x | 2.51x |
+| push + pop | 1,024 B | 253 (228–269) | 104 (75.2–113) | 88.3 (64.0–106) | 233 (198–244) | 456 (357–542) | 2.44x | 2.87x |
 
 99th percentile time in µs for a push followed by a pop, both synced. Lower is better.
 
 | operation | payload | java | pmqueue | pmqueue-excl | sqlite | queue-file | pmqueue vs java | pmqueue-excl vs java |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| push + pop | 1,024 B | 1.31K (1.10K–1.33K) | 709 (352–901) | 552 (468–867) | 1.15K (828–2.21K) | 2.10K (1.64K–17.1K) | 1.85x | 2.37x |
+| push + pop | 1,024 B | 1.19K (962–1.51K) | 593 (555–907) | 483 (332–625) | 1.05K (744–1.25K) | 1.67K (964–2.31K) | 2.00x | 2.45x |
 
 Maximum time in µs for a push followed by a pop, both synced. Lower is better.
 
 | operation | payload | java | pmqueue | pmqueue-excl | sqlite | queue-file | pmqueue vs java | pmqueue-excl vs java |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| push + pop | 1,024 B | 3.30K (2.28K–9.38K) | 2.14K (1.98K–2.98K) | 1.92K (1.60K–3.06K) | 2.88K (1.32K–19.1K) | 3.31K (2.41K–27.8K) | 1.54x | 1.72x |
+| push + pop | 1,024 B | 2.15K (1.76K–2.78K) | 2.70K (1.29K–3.21K) | 2.54K (1.52K–3.30K) | 2.77K (2.31K–3.27K) | 2.88K (2.17K–3.81K) | 0.80x | 0.85x |
 
 ## Synced per operation, many threads
 
@@ -49,12 +49,12 @@ Messages of 1,024 B per second, all threads together, on one queue.
 
 | operation | threads | java | pmqueue | pmqueue-excl | sqlite | pmqueue vs java | pmqueue-excl vs java |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| push | 1 | 5.73K (4.76K–6.12K) | 13.7K (12.5K–14.4K) | 13.0K (11.5K–21.5K) | 7.33K (5.86K–8.04K) | 2.39x | 2.28x |
-| push | 4 | 2.99K (2.78K–3.56K) | 22.5K (20.9K–24.6K) | 25.1K (22.8K–29.0K) | 8.15K (7.85K–8.31K) | 7.54x | 8.40x |
-| push | 16 | 2.82K (2.35K–4.40K) | 39.9K (35.5K–44.7K) | 47.4K (44.3K–51.9K) | 7.09K (6.82K–8.31K) | 14.1x | 16.8x |
-| pop | 1 | 8.68K (7.69K–12.3K) | 16.0K (13.3K–20.1K) | 15.7K (14.3K–23.6K) | 7.04K (5.86K–9.56K) | 1.84x | 1.81x |
-| pop | 4 | 4.65K (3.10K–6.11K) | 29.8K (27.8K–31.7K) | 30.1K (23.3K–37.9K) | 7.45K (6.98K–9.51K) | 6.42x | 6.47x |
-| pop | 16 | 4.28K (3.70K–4.40K) | 49.5K (47.2K–58.2K) | 58.7K (52.4K–69.1K) | 7.43K (6.88K–8.39K) | 11.6x | 13.7x |
+| push | 1 | 5.50K (5.18K–6.65K) | 14.1K (12.6K–16.0K) | 13.3K (12.9K–15.7K) | 6.99K (6.23K–8.12K) | 2.56x | 2.43x |
+| push | 4 | 3.70K (3.27K–4.65K) | 22.3K (20.2K–27.4K) | 24.0K (19.5K–27.3K) | 6.97K (6.61K–9.03K) | 6.02x | 6.48x |
+| push | 16 | 3.49K (3.03K–3.73K) | 44.4K (41.8K–48.5K) | 51.7K (45.9K–54.9K) | 7.05K (6.80K–7.68K) | 12.7x | 14.8x |
+| pop | 1 | 7.81K (6.05K–8.62K) | 14.4K (13.1K–16.9K) | 14.0K (13.2K–20.5K) | 7.36K (5.32K–7.99K) | 1.84x | 1.79x |
+| pop | 4 | 5.35K (3.21K–6.55K) | 26.4K (21.8K–32.9K) | 27.9K (20.8K–30.5K) | 7.50K (5.82K–8.46K) | 4.94x | 5.21x |
+| pop | 16 | 3.72K (3.02K–4.79K) | 64.7K (54.5K–74.5K) | 67.2K (60.8K–74.0K) | 6.96K (5.87K–7.28K) | 17.4x | 18.1x |
 
 ## Synced per 64 messages
 
@@ -62,15 +62,15 @@ Messages per second. One sync covers 64 messages. pmqueue, SQLite and queue-file
 
 | operation | payload | java | pmqueue | pmqueue-excl | sqlite | queue-file | pmqueue vs java | pmqueue-excl vs java |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| push, 64 at a time | 64 B | 270K (188K–294K) | 739K (660K–872K) | 783K (730K–852K) | 310K (229K–341K) | 232K (172K–313K) | 2.74x | 2.90x |
-| push, 64 at a time | 1,024 B | 127K (122K–146K) | 208K (126K–212K) | 252K (218K–266K) | 111K (111K–114K) | 170K (150K–179K) | 1.63x | 1.98x |
-| push, 64 at a time | 8,192 B | 46.2K (42.6K–50.5K) | 56.1K (52.7K–64.7K) | 55.8K (51.2K–64.0K) | 29.9K (27.7K–31.7K) | 53.2K (51.7K–62.2K) | 1.21x | 1.21x |
-| push, 64 at a time | 65,536 B | 9.77K (9.01K–10.1K) | 14.2K (13.4K–14.4K) | 13.6K (13.1K–13.8K) | 4.91K (4.34K–5.55K) | 13.1K (11.9K–13.4K) | 1.45x | 1.40x |
-| pop, 64 at a time | 64 B |  | 888K (697K–1.15M) | 862K (696K–963K) | 260K (248K–283K) | 442K (369K–449K) |  |  |
-| pop, 64 at a time | 1,024 B |  | 634K (571K–829K) | 564K (494K–869K) | 105K (91.9K–118K) | 318K (312K–381K) |  |  |
-| pop, 64 at a time | 8,192 B |  | 189K (180K–192K) | 157K (151K–162K) | 66.4K (55.9K–68.5K) | 143K (127K–148K) |  |  |
-| pop, 64 at a time | 65,536 B |  | 48.1K (43.5K–51.7K) | 43.9K (42.2K–49.5K) | 24.3K (23.4K–29.6K) | 29.1K (28.6K–32.4K) |  |  |
-| claim + ack, 64 at a time | 1,024 B |  | 484K (452K–669K) | 509K (458K–529K) |  |  |  |  |
+| push, 64 at a time | 64 B | 258K (234K–278K) | 718K (704K–824K) | 772K (629K–868K) | 263K (254K–346K) | 231K (190K–269K) | 2.78x | 2.99x |
+| push, 64 at a time | 1,024 B | 122K (116K–152K) | 221K (188K–273K) | 224K (204K–342K) | 101K (97.9K–116K) | 151K (121K–199K) | 1.81x | 1.83x |
+| push, 64 at a time | 8,192 B | 45.1K (43.3K–47.6K) | 57.5K (53.5K–63.6K) | 56.6K (56.4K–62.3K) | 28.3K (25.7K–32.1K) | 55.1K (53.1K–64.7K) | 1.28x | 1.26x |
+| push, 64 at a time | 65,536 B | 9.14K (8.36K–9.79K) | 13.2K (12.7K–14.2K) | 13.4K (13.1K–14.2K) | 4.33K (3.95K–5.01K) | 12.9K (12.3K–13.4K) | 1.45x | 1.47x |
+| pop, 64 at a time | 64 B |  | 798K (685K–1.03M) | 886K (808K–1.08M) | 258K (224K–307K) | 396K (381K–526K) |  |  |
+| pop, 64 at a time | 1,024 B |  | 676K (507K–799K) | 665K (614K–715K) | 93.9K (92.4K–112K) | 329K (281K–367K) |  |  |
+| pop, 64 at a time | 8,192 B |  | 142K (116K–156K) | 125K (103K–132K) | 50.6K (50.2K–58.4K) | 138K (124K–176K) |  |  |
+| pop, 64 at a time | 65,536 B |  | 39.5K (30.9K–44.5K) | 41.1K (38.2K–44.1K) | 23.3K (21.7K–24.6K) | 28.8K (24.1K–33.3K) |  |  |
+| claim + ack, 64 at a time | 1,024 B |  | 463K (397K–562K) | 467K (413K–549K) |  |  |  |  |
 
 ## Not synced
 
@@ -78,24 +78,37 @@ Messages per second. Every call hands its data to the operating system before it
 
 | operation | payload | pmqueue | pmqueue-excl | sqlite | queue-file |
 | --- | --- | ---: | ---: | ---: | ---: |
-| push | 64 B | 801K (635K–951K) | 2.39M (2.18M–2.62M) | 168K (140K–176K) | 979K (962K–1.09M) |
-| push | 1,024 B | 620K (565K–635K) | 1.30M (1.05M–1.34M) | 132K (95.9K–153K) | 515K (496K–545K) |
-| push | 8,192 B | 200K (167K–215K) | 268K (208K–279K) | 59.8K (54.9K–64.7K) | 101K (96.5K–109K) |
-| push | 65,536 B | 40.7K (39.7K–47.0K) | 45.8K (40.8K–53.1K) | 12.7K (12.0K–13.6K) | 18.8K (17.9K–20.5K) |
-| pop | 64 B | 703K (619K–747K) | 1.51M (1.41M–1.56M) | 165K (149K–212K) | 1.04M (966K–1.23M) |
-| pop | 1,024 B | 658K (606K–730K) | 1.39M (1.31M–1.42M) | 107K (97.7K–113K) | 689K (622K–824K) |
-| pop | 8,192 B | 347K (339K–352K) | 518K (503K–582K) | 75.6K (72.0K–80.8K) | 214K (203K–222K) |
-| pop | 65,536 B | 73.7K (59.3K–77.9K) | 75.1K (70.2K–79.8K) | 23.2K (21.5K–25.6K) | 32.4K (31.6K–37.8K) |
-| push, 64 at a time | 64 B | 15.9M (14.9M–16.8M) | 21.1M (17.4M–21.8M) | 1.04M (874K–1.31M) | 5.57M (5.23M–6.10M) |
-| push, 64 at a time | 1,024 B | 2.80M (2.50M–2.94M) | 2.94M (2.01M–3.21M) | 486K (455K–530K) | 1.22M (994K–1.26M) |
-| push, 64 at a time | 8,192 B | 191K (185K–197K) | 181K (167K–209K) | 92.3K (81.3K–112K) | 164K (150K–170K) |
-| push, 64 at a time | 65,536 B | 38.0K (35.1K–39.9K) | 42.4K (34.3K–46.0K) | 14.3K (13.7K–15.3K) | 21.3K (20.1K–21.6K) |
-| pop, 64 at a time | 64 B | 9.91M (6.98M–11.0M) | 11.4M (9.56M–12.9M) | 1.51M (1.15M–1.61M) | 1.12M (1.11M–1.14M) |
-| pop, 64 at a time | 1,024 B | 3.27M (3.16M–3.86M) | 3.34M (2.96M–3.68M) | 599K (575K–634K) | 746K (727K–875K) |
-| pop, 64 at a time | 8,192 B | 371K (279K–396K) | 296K (271K–316K) | 268K (264K–291K) | 223K (214K–235K) |
-| pop, 64 at a time | 65,536 B | 57.2K (56.3K–60.2K) | 58.1K (52.5K–64.4K) | 35.8K (29.3K–40.6K) | 34.0K (33.9K–35.6K) |
-| claim + ack | 1,024 B | 339K (326K–341K) | 706K (617K–802K) |  |  |
-| claim + ack, 64 at a time | 1,024 B | 2.02M (1.87M–2.04M) | 2.13M (2.10M–2.30M) |  |  |
+| push | 64 B | 861K (650K–903K) | 1.98M (1.52M–2.13M) | 162K (126K–178K) | 1.03M (947K–1.06M) |
+| push | 1,024 B | 575K (535K–611K) | 1.04M (733K–1.10M) | 119K (87.3K–134K) | 506K (426K–519K) |
+| push | 8,192 B | 196K (187K–211K) | 214K (190K–296K) | 54.8K (39.5K–58.9K) | 92.8K (86.5K–96.6K) |
+| push | 65,536 B | 44.6K (37.6K–46.8K) | 43.8K (37.7K–46.9K) | 11.3K (9.03K–13.1K) | 18.1K (17.4K–19.1K) |
+| pop | 64 B | 751K (647K–817K) | 1.29M (1.23M–1.43M) | 151K (115K–166K) | 909K (747K–988K) |
+| pop | 1,024 B | 678K (538K–707K) | 1.20M (1.04M–1.28M) | 102K (88.9K–104K) | 623K (562K–687K) |
+| pop | 8,192 B | 355K (331K–365K) | 465K (459K–490K) | 61.7K (57.7K–71.4K) | 208K (194K–219K) |
+| pop | 65,536 B | 65.6K (49.9K–70.3K) | 65.2K (64.1K–68.3K) | 22.5K (21.6K–23.6K) | 32.1K (27.6K–32.6K) |
+| push, 64 at a time | 64 B | 16.8M (12.9M–17.9M) | 18.5M (17.7M–23.4M) | 913K (800K–1.26M) | 5.31M (4.29M–5.42M) |
+| push, 64 at a time | 1,024 B | 2.69M (2.15M–2.77M) | 2.62M (2.45M–2.85M) | 444K (363K–547K) | 1.07M (1.03M–1.22M) |
+| push, 64 at a time | 8,192 B | 178K (157K–190K) | 187K (177K–193K) | 86.8K (76.0K–103K) | 171K (155K–177K) |
+| push, 64 at a time | 65,536 B | 39.1K (34.3K–42.9K) | 40.4K (36.4K–41.6K) | 12.5K (12.0K–13.1K) | 21.3K (19.7K–22.2K) |
+| pop, 64 at a time | 64 B | 10.3M (8.63M–11.3M) | 11.1M (10.1M–12.8M) | 1.54M (1.30M–1.68M) | 1.15M (1.11M–1.21M) |
+| pop, 64 at a time | 1,024 B | 3.04M (2.72M–3.39M) | 3.43M (3.18M–4.01M) | 539K (481K–595K) | 683K (570K–883K) |
+| pop, 64 at a time | 8,192 B | 305K (282K–359K) | 272K (223K–313K) | 247K (188K–289K) | 208K (197K–238K) |
+| pop, 64 at a time | 65,536 B | 56.0K (52.5K–62.7K) | 57.7K (55.1K–63.1K) | 33.6K (29.1K–34.7K) | 32.8K (29.4K–35.1K) |
+| claim + ack | 1,024 B | 365K (351K–397K) | 623K (538K–733K) |  |  |
+| claim + ack, 64 at a time | 1,024 B | 1.85M (1.64M–2.00M) | 1.87M (1.81M–1.97M) |  |  |
+
+## Not synced, many threads
+
+Messages of 1,024 B per second, all threads together, on one queue.
+
+| operation | threads | pmqueue | pmqueue-excl | sqlite |
+| --- | --- | ---: | ---: | ---: |
+| push | 1 | 564K (552K–584K) | 1.00M (767K–1.10M) | 117K (96.7K–121K) |
+| push | 4 | 237K (217K–257K) | 307K (292K–318K) | 104K (98.3K–117K) |
+| push | 16 | 200K (198K–224K) | 228K (219K–232K) | 89.6K (84.8K–91.3K) |
+| pop | 1 | 623K (513K–663K) | 1.06M (861K–1.15M) | 79.0K (73.2K–100K) |
+| pop | 4 | 422K (411K–431K) | 503K (472K–529K) | 86.4K (80.4K–97.9K) |
+| pop | 16 | 369K (353K–403K) | 467K (423K–483K) | 77.2K (71.1K–89.3K) |
 
 ## Opening a queue
 
@@ -103,5 +116,5 @@ Median time in µs to open a queue that holds messages of 1,024 B, see whether i
 
 | messages in the queue | java | pmqueue | sqlite | queue-file | pmqueue vs java |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 5,000 | 3.53K (2.10K–3.70K) | 124 (94.2–145) | 82.0 (81.0–111) | 4.92 (3.87–5.06) | 28.5x |
-| 200,000 | 3.89K (2.19K–4.17K) | 351 (286–508) | 82.0 (62.6–119) | 4.41 (3.89–5.02) | 11.1x |
+| 5,000 | 3.43K (1.81K–3.98K) | 152 (94.2–185) | 83.0 (78.6–86.4) | 5.65 (3.98–5.87) | 22.6x |
+| 200,000 | 4.01K (2.15K–4.28K) | 361 (249–391) | 85.4 (72.2–144) | 5.13 (4.03–5.21) | 11.1x |

@@ -1,4 +1,5 @@
-"""Describes the machine and the versions under test, as JSON. Used by run.sh."""
+"""Describes the machine and the versions under test, as JSON. Used by run.sh,
+and by macro.sh with "-" for the Java arguments."""
 
 import datetime
 import json
@@ -43,6 +44,13 @@ if fs == "tmpfs":
     print(f"warning: {data} is in memory, so syncs cost nothing there", file=sys.stderr)
 
 memory_kb = read("/proc/meminfo", r"^MemTotal:\s*(\d+)")
+with_java = {}
+if java != "-":
+    with_java = {
+        "java": run(java, "-version").splitlines()[1],
+        "java_flags": java_flags,
+        "java_baseline_commit": git("rev-parse", baseline),
+    }
 json.dump(
     {
         "date": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
@@ -56,9 +64,7 @@ json.dump(
         "data_mount_options": options,
         "sync_delay_us": int(delay),
         "trials": int(trials),
-        "java": run(java, "-version").splitlines()[1],
-        "java_flags": java_flags,
-        "java_baseline_commit": git("rev-parse", baseline),
+        **with_java,
         "rustc": run("rustc", "--version"),
         "rust_profile": "release: opt-level 3, no LTO, default codegen units",
         "pmqueue_commit": git("rev-parse", "HEAD"),

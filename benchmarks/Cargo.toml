@@ -10,6 +10,17 @@ pmqueue = { path = ".." }
 queue-file = "2"
 rusqlite = { version = "0.44", features = ["bundled"] }
 
+[dev-dependencies]
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+
+# Needs RUSTFLAGS="--cfg pmqueue_internals"; without it there is nothing to run.
+[[bench]]
+name = "micro"
+harness = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(pmqueue_internals)'] }
+
 # What `cargo build --release` gives by default. No LTO, no special flags.
 [profile.release]
 opt-level = 3

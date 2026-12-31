@@ -1,7 +1,8 @@
 //! Runs one scenario on one engine once, and prints the result as one line of
-//! JSON. `run.sh` calls this for every combination; see README.md.
+//! JSON. `run.sh` and `macro.sh` call this for every combination; see README.md.
 
 mod engines;
+mod macros;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -20,6 +21,10 @@ struct Run {
     size: usize,
     threads: usize,
     ops: usize,
+    /// How long the scenarios in `macros` run.
+    secs: f64,
+    /// Messages in the queue beforehand, for the scenarios in `macros`.
+    backlog: u64,
     file: PathBuf,
 }
 
@@ -39,7 +44,9 @@ impl Timing {
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args == ["versions"] {
-        println!("{{\"sqlite\":\"{}\"}}", rusqlite::version());
+        // ab.sh sets this when it builds, to tell its two programs apart.
+        let build = option_env!("PMQUEUE_BENCH_BUILD").unwrap_or("");
+        println!("{{\"sqlite\":\"{}\",\"build\":\"{build}\"}}", rusqlite::version());
         return Ok(());
     }
     let args: HashMap<&str, &str> = args.iter().filter_map(|a| a.split_once('=')).collect();
@@ -50,34 +57,47 @@ fn main() -> Result<()> {
         durability: get("durability")?.to_owned(),
         size: get("size")?.parse()?,
         threads: get("threads")?.parse()?,
-        ops: get("ops")?.parse()?,
+        ops: args.get("ops").map_or(Ok(0), |n| n.parse())?,
+        secs: args.get("secs").map_or(Ok(1.0), |n| n.parse())?,
+        backlog: args.get("backlog").map_or(Ok(0), |n| n.parse())?,
         file: Path::new(get("dir")?).join("bench.queue"),
     };
-    let t = run.go()?;
-
-    let mut json = format!(
+    if let Some(role) = args.get("role") {
+        return macros::child(&run, role);
+    }
+    let (ops, elapsed, fields) = match macros::run(&run) {
+        Some(report) => {
+            let r = report?;
+            (r.ops, r.elapsed, r.fields)
+        }
+        None => {
+            check_that(run.ops > 0, "ops= is given")?;
+            let t = run.go()?;
+            (t.ops as u64, t.elapsed, percentiles(t.samples))
+        }
+    };
+    println!(
         "{{\"engine\":\"{}\",\"scenario\":\"{}\",\"durability\":\"{}\",\"size\":{},\
-         \"threads\":{},\"trial\":{},\"ops\":{},\"elapsed_ns\":{},\"ops_per_sec\":{:.1}",
+         \"threads\":{},\"trial\":{},\"ops\":{ops},\"elapsed_ns\":{},\"ops_per_sec\":{:.1}{fields}}}",
         get("engine")?,
         run.scenario,
         run.durability,
         run.size,
         run.threads,
         get("trial")?,
-        t.ops,
-        t.elapsed.as_nanos(),
-        t.ops as f64 / t.elapsed.as_secs_f64(),
+        elapsed.as_nanos(),
+        ops as f64 / elapsed.as_secs_f64(),
     );
-    let mut samples = t.samples;
-    samples.sort_unstable();
-    if let Some(max) = samples.last() {
-        let at = |q: f64| samples[(samples.len() as f64 * q) as usize] as f64 / 1e3;
-        let max = *max as f64 / 1e3;
-        json +=
-            &format!(",\"p50_us\":{:.2},\"p99_us\":{:.2},\"max_us\":{max:.2}", at(0.5), at(0.99));
-    }
-    println!("{json}}}");
     Ok(())
+}
+
+/// Fields for the JSON, if there are any samples.
+fn percentiles(mut samples: Vec<u64>) -> String {
+    samples.sort_unstable();
+    let Some(max) = samples.last() else { return String::new() };
+    let at = |q: f64| samples[(samples.len() as f64 * q) as usize] as f64 / 1e3;
+    let max = *max as f64 / 1e3;
+    format!(",\"p50_us\":{:.2},\"p99_us\":{:.2},\"max_us\":{max:.2}", at(0.5), at(0.99))
 }
 
 impl Run {

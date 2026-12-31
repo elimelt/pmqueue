@@ -46,3 +46,73 @@ jobs:
       - uses: actions/checkout@v5
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo check --locked --manifest-path benchmarks/Cargo.toml
+
+  # Goes through every order in which a few threads can run (src/loom_tests.rs),
+  # with up to 3 or 4 switches between them that they didn't ask for.
+  thread-orders:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --release --locked --lib loom_tests
+        env:
+          RUSTFLAGS: --cfg loom
+          MORE_PREEMPTIONS: 1
+
+  # Every history of up to 3 operations, with every crash (src/exhaustive_tests.rs).
+  short-histories:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --release --locked --lib exhaustive_tests -- --nocapture
+        env:
+          MORE_OPERATIONS: 1
+
+  # Proves the properties in src/proofs.rs for all inputs up to a size.
+  proofs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo install --locked kani-verifier --version 0.69.0 && cargo kani setup
+      # One at a time, with a limit on memory, so that a proof that needs too much
+      # fails by itself and not together with the machine.
+      - run: |
+          failed=0
+          for proof in $(grep -A3 'kani::proof' src/proofs.rs | sed -n 's/^ *fn \([a-z_]*\).*/\1/p'); do
+            start=$SECONDS
+            if (ulimit -v 14000000; timeout 1200 cargo kani --lib -Z stubbing \
+              --harness "proofs::harnesses::$proof" --exact) > "$proof.log" 2>&1; then
+              echo "proved in $((SECONDS - start)) s: $proof"
+            else
+              echo "::error::not proved after $((SECONDS - start)) s: $proof"
+              grep -E '^(Failed Checks|VERIFICATION|error|.*(bad_alloc|out of memory))' "$proof.log" || tail -n 20 "$proof.log"
+              failed=1
+            fi
+          done
+          exit $failed
+
+  fuzz:
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [crashes, open, decode, model]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install nightly --profile minimal
+      - run: cargo install cargo-fuzz --locked --version 0.13.2
+      # A limit on single allocations, because a damaged file must not cause any
+      # that are out of proportion.
+      - run: >
+          cargo +nightly fuzz run ${{ matrix.target }} --
+          -max_total_time=120 -max_len=1500 -len_control=0 -timeout=10
+          -rss_limit_mb=2048 -malloc_limit_mb=300
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: fuzz/artifacts

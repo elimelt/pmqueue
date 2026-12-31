@@ -116,7 +116,11 @@ A sequence of operations, applied in order before the frame's messages are added
 | 4 | NEXT | sequence number (8), slot (4), number of slots (4) of the segment that follows |
 
 - CURSOR says where the next message is that has not been delivered yet. A pop is
-  a CURSOR alone.
+  two of them, for the place before it and the place after it.
+- If a frame has two, the first says where the writer had the cursor before. A
+  reader that has it elsewhere has not seen what the writer saw, so there is damage
+  between them. The first version of pmqueue (19c4c99) only writes the second, and
+  takes both for two moves, which ends in the same place.
 - LEASE creates or replaces the leases of messages that were delivered and not
   acknowledged. The deadline is in milliseconds since 1970.
 - ACK removes leases, and with them the messages.

@@ -14,14 +14,19 @@ include = ["src/**", "tests/**", "examples/**", "docs/*.md", "README.md", "LICEN
 [dependencies]
 crc32fast = "1.4"
 
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
+
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
 tempfile = "3"
 
 [workspace]
-exclude = ["benchmarks"]
+exclude = ["benchmarks", "fuzz"]
 
 [lints.rust]
+# `pmqueue_internals` opens the inside to benchmarks/benches, `fuzzing` to fuzz/.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)', 'cfg(loom)', 'cfg(pmqueue_internals)', 'cfg(kani)'] }
 unsafe_code = "forbid"
 missing_docs = "warn"
 

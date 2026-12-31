@@ -199,3 +199,159 @@ fn each_waiting_consumer_gets_its_answer() {
         });
     }
 }
+
+/// Something that a thread did, and when it began and ended.
+struct Call {
+    pushed: bool,
+    /// Of the messages pushed or popped. None, if the queue was empty.
+    ids: std::ops::Range<u64>,
+    began: u64,
+    ended: u64,
+}
+
+/// Whether what the threads saw can be explained by calls that took effect one
+/// after the other, each at some moment between its beginning and its end
+/// (linearizability). For a queue whose ids give the order, that is so if none of
+/// the following four things has happened.
+fn check_order(mut calls: Vec<Call>, total: u64) {
+    calls.sort_by_key(|c| c.ids.start);
+    let mut times = [vec![(0, 0); total as usize + 1], vec![(0, 0); total as usize + 1]];
+    for pushed in [true, false] {
+        // 1. Messages are missing, come twice, or others came into a batch.
+        // 2. A call that had ended before another one began is behind it.
+        let mut next = 1;
+        for c in calls.iter().filter(|c| c.pushed == pushed && !c.ids.is_empty()) {
+            assert_eq!(c.ids.start, next, "ids of calls, pushed = {pushed}");
+            next = c.ids.end;
+            for id in c.ids.clone() {
+                times[usize::from(pushed)][id as usize] = (c.began, c.ended);
+            }
+        }
+        assert_eq!(next, total + 1);
+        let mut first_end = u64::MAX;
+        for (id, &(began, ended)) in times[usize::from(pushed)].iter().enumerate().skip(1).rev() {
+            assert!(began < first_end, "message {id} is out of order, pushed = {pushed}");
+            first_end = first_end.min(ended);
+        }
+    }
+    let [pops, pushes] = times;
+    // 3. A message came out before it went in.
+    for (id, (pop, push)) in pops.iter().zip(&pushes).enumerate().skip(1) {
+        assert!(push.0 < pop.1, "message {id} was popped before it was pushed");
+    }
+    // 4. A queue that had messages in it all the time was called empty.
+    let mut there: Vec<(u64, u64)> =
+        pushes.iter().zip(&pops).skip(1).map(|(a, b)| (a.1, b.0)).collect();
+    there.retain(|(from, to)| from < to);
+    there.sort_unstable();
+    let mut spans: Vec<(u64, u64)> = Vec::new();
+    for (from, to) in there {
+        match spans.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => spans.push((from, to)),
+        }
+    }
+    for c in calls.iter().filter(|c| c.ids.is_empty()) {
+        let n = spans.partition_point(|span| span.0 <= c.began);
+        let full = n > 0 && spans[n - 1].1 >= c.ended;
+        assert!(!full, "the queue was not empty from {} to {}", c.began, c.ended);
+    }
+}
+
+#[test]
+fn calls_take_effect_one_after_the_other() {
+    const EACH: u64 = 1000;
+    let temp = Temp::new();
+    for (way, handle) in ways_to_share(&temp) {
+        let calls = must_finish(way, move || {
+            let handle = &handle;
+            let clock = &AtomicU64::new(0);
+            let left = &AtomicU64::new(PRODUCERS * EACH);
+            let now = move || clock.fetch_add(1, Ordering::SeqCst);
+            thread::scope(|s| {
+                let producers = (0..PRODUCERS).map(|p| {
+                    s.spawn(move || {
+                        let (queue, mut rng) = (handle(), Rng::new(p));
+                        let (mut calls, mut todo) = (Vec::new(), EACH);
+                        while todo > 0 {
+                            let n = (1 + rng.below(3) as u64).min(todo);
+                            todo -= n;
+                            let began = now();
+                            let ids = if n == 1 {
+                                let id = queue.push("x").unwrap();
+                                id..id + 1
+                            } else {
+                                queue.push_batch((0..n).map(|_| "x")).unwrap()
+                            };
+                            calls.push(Call { pushed: true, ids, began, ended: now() });
+                            // So that consumers find the queue empty now and then.
+                            if rng.below(20) == 0 {
+                                thread::sleep(Duration::from_micros(200));
+                            }
+                        }
+                        calls
+                    })
+                });
+                let producers: Vec<_> = producers.collect();
+                let consumers = (0..CONSUMERS).map(|c| {
+                    s.spawn(move || {
+                        let (queue, mut rng) = (handle(), Rng::new(100 + c));
+                        let mut calls = Vec::new();
+                        while left.load(Ordering::Relaxed) > 0 {
+                            let began = now();
+                            let got = queue.pop_batch(1 + rng.below(3)).unwrap();
+                            let ended = now();
+                            left.fetch_sub(got.len() as u64, Ordering::Relaxed);
+                            let first = got.first().map_or(0, |m| m.id());
+                            let ids = first..first + got.len() as u64;
+                            assert!(got.iter().map(|m| m.id()).eq(ids.clone()));
+                            calls.push(Call { pushed: false, ids, began, ended });
+                        }
+                        calls
+                    })
+                });
+                let consumers: Vec<_> = consumers.collect();
+                let all = producers.into_iter().chain(consumers);
+                all.flat_map(|t| t.join().unwrap()).collect::<Vec<_>>()
+            })
+        });
+        assert!(calls.iter().any(|c| c.ids.is_empty()), "the queue was never empty");
+        check_order(calls, PRODUCERS * EACH);
+    }
+}
+
+#[test]
+fn the_check_of_the_order_finds_every_kind_of_mistake() {
+    let call = |pushed, ids, began, ended| Call { pushed, ids, began, ended };
+    let bad: [Vec<Call>; 6] = [
+        // Popped twice, and not at all.
+        vec![call(true, 1..2, 0, 1), call(false, 1..2, 2, 3), call(false, 1..2, 4, 5)],
+        vec![call(true, 1..2, 0, 1)],
+        // The second push came first, and then the second pop.
+        vec![call(true, 2..3, 0, 1), call(true, 1..2, 2, 3), call(false, 1..3, 4, 5)],
+        vec![call(true, 1..3, 0, 1), call(false, 2..3, 2, 3), call(false, 1..2, 4, 5)],
+        vec![call(false, 1..2, 0, 1), call(true, 1..2, 2, 3)],
+        // One message or the other was there while the queue was called empty.
+        vec![
+            call(true, 1..2, 0, 1),
+            call(false, 0..0, 2, 9),
+            call(true, 2..3, 3, 4),
+            call(false, 1..2, 5, 6),
+            call(false, 2..3, 10, 11),
+        ],
+    ];
+    let totals = [1, 1, 2, 2, 1, 2];
+    for (n, (calls, total)) in bad.into_iter().zip(totals).enumerate() {
+        assert!(std::panic::catch_unwind(|| check_order(calls, total)).is_err(), "mistake {n}");
+    }
+    check_order(
+        vec![
+            call(true, 1..2, 0, 1),
+            call(false, 0..0, 2, 9),
+            call(false, 1..2, 4, 6),
+            call(true, 2..3, 3, 5),
+            call(false, 2..3, 10, 11),
+        ],
+        2,
+    );
+}
