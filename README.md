@@ -91,8 +91,8 @@ Order is first in, first out. Messages that come back go first.
 
 ### Command line
 
-`cargo install --git https://github.com/elimelt/pmqueue` gives you a small tool
-for scripts and for looking inside a queue:
+`cargo install --git https://github.com/elimelt/pmqueue pmqueue` gives you a small
+tool for scripts and for looking inside a queue:
 
 ```text
 $ pmqueue push jobs.pmq hello world
